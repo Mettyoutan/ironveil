@@ -6,6 +6,7 @@ from ironveil.upstream.client import (
     UpstreamClient,
     UpstreamError,
     UpstreamResponse,
+    UpstreamStream,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "UpstreamClient",
     "UpstreamError",
     "UpstreamResponse",
+    "UpstreamStream",
 ]

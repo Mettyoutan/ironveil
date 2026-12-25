@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping, MutableMapping
 from typing import Any
 
 import pytest
@@ -199,7 +200,7 @@ def test_chat_completions_returns_400_on_malformed_json_body() -> None:
     _assert_observability_headers(response.headers)
 
 
-def test_chat_completions_rejects_streaming_until_stream_ticket() -> None:
+def test_chat_completions_rejects_non_boolean_stream_field() -> None:
     app, vkey, upstream, _ = _build_proxy_app()
 
     with TestClient(app) as client:
@@ -208,7 +209,7 @@ def test_chat_completions_rejects_streaming_until_stream_ticket() -> None:
             headers={"Authorization": f"Bearer {vkey.raw}"},
             json={
                 "model": "gpt-4o-mini",
-                "stream": True,
+                "stream": "yes",
                 "messages": [{"role": "user", "content": "halo"}],
             },
         )
@@ -603,3 +604,317 @@ def test_chat_completions_blocks_secret_with_400_when_strict_block_secrets_enabl
     assert upstream.received_payloads == []
     assert vault.active_keys == []
     _assert_observability_headers(response.headers)
+
+
+def _sse_data_line(content: str | None, *, finish_reason: str | None = None) -> str:
+    delta: dict[str, object] = {}
+    if content is not None:
+        delta["content"] = content
+    chunk = {
+        "id": "chatcmpl-sse-001",
+        "object": "chat.completion.chunk",
+        "created": 1735128000,
+        "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+    return f"data: {json.dumps(chunk)}"
+
+
+def test_chat_completions_streams_sse_with_split_chunk_rehydration_and_vault_cleanup() -> None:
+    vault = InMemoryVault()
+    fake_upstream = FakeUpstream(
+        stream_lines=[
+            _sse_data_line("Verifikasi NIK <IV_N"),
+            "",
+            _sse_data_line("IK_1>, HP <iv_ph"),
+            "",
+            _sse_data_line("one_1>, Secret <REDACTED_SECRET_1>."),
+            "",
+            _sse_data_line(None, finish_reason="stop"),
+            "",
+            "data: [DONE]",
+            "",
+        ]
+    )
+    app, vkey, upstream, _ = _build_proxy_app(upstream=fake_upstream, vault=vault)
+
+    raw_nik = "3273011508950001"
+    raw_phone = "081234567890"
+    raw_secret = "sk-proj-TestFakeKey9a8b7c6d5e4f3g2h1i0j9k8l"
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": f"NIK {raw_nik}, HP {raw_phone}, key {raw_secret}",
+                    }
+                ],
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    _assert_base_observability_headers(response.headers)
+    assert response.headers["X-IronVeil-Entities-Masked"] == "2"
+    assert response.headers["X-IronVeil-Secrets-Redacted"] == "1"
+
+    assert len(upstream.received_payloads) == 1
+    sent_text = str(upstream.received_payloads[0])
+    assert raw_nik not in sent_text
+    assert raw_phone not in sent_text
+    assert raw_secret not in sent_text
+
+    data_lines = [
+        line.removeprefix("data: ")
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert data_lines[-1] == "[DONE]"
+    assembled = "".join(
+        json.loads(item)["choices"][0]["delta"].get("content", "") for item in data_lines[:-1]
+    )
+    assert assembled == f"Verifikasi NIK {raw_nik}, HP {raw_phone}, Secret <REDACTED_SECRET_1>."
+    assert vault.active_keys == []
+    assert fake_upstream.stream_closed_count == 1
+
+
+def test_chat_completions_stream_returns_502_and_cleans_vault_on_pre_stream_error() -> None:
+    vault = InMemoryVault()
+    app, vkey, _, _ = _build_proxy_app(
+        upstream=FakeUpstream(error=UpstreamError("upstream unavailable")),
+        vault=vault,
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "NIK saya 3273011508950001."}],
+            },
+        )
+
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "upstream_error"
+    _assert_base_observability_headers(response.headers)
+    assert response.headers["X-IronVeil-Entities-Masked"] == "1"
+    assert vault.active_keys == []
+
+
+def test_chat_completions_stream_cleans_vault_when_stream_errors_mid_flight() -> None:
+    vault = InMemoryVault()
+
+    async def failing_stream(_payload: dict[str, object]) -> AsyncIterator[str]:
+        yield _sse_data_line("Mulai <IV_N")
+        raise RuntimeError("mid-stream upstream reset")
+
+    fake_upstream = FakeUpstream(stream_factory=failing_stream)
+    app, vkey, _, _ = _build_proxy_app(upstream=fake_upstream, vault=vault)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "NIK saya 3273011508950001."}],
+            },
+        )
+
+    assert vault.active_keys == []
+    assert fake_upstream.stream_closed_count == 1
+
+
+def test_chat_completions_stream_cleans_vault_when_client_aborts_early() -> None:
+    vault = InMemoryVault()
+    fake_upstream = FakeUpstream(
+        stream_lines=[
+            _sse_data_line("Bagian 1 "),
+            _sse_data_line("NIK <IV_NIK_1>"),
+            _sse_data_line("Bagian 3"),
+            "data: [DONE]",
+        ]
+    )
+    app, vkey, _, _ = _build_proxy_app(upstream=fake_upstream, vault=vault)
+
+    with (
+        TestClient(app) as client,
+        client.stream(
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "NIK saya 3273011508950001."}],
+            },
+        ) as response,
+    ):
+        assert response.status_code == 200
+        first_line = next(response.iter_lines())
+        assert first_line.startswith("data: ")
+
+    assert vault.active_keys == []
+    assert fake_upstream.stream_closed_count == 1
+
+
+def test_chat_completions_stream_passes_through_4xx_json_and_cleans_vault() -> None:
+    vault = InMemoryVault()
+    error_payload = {"error": {"message": "Unknown model", "type": "invalid_request_error"}}
+    app, vkey, _, _ = _build_proxy_app(
+        upstream=FakeUpstream(response=UpstreamResponse(status_code=400, payload=error_payload)),
+        vault=vault,
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "bad-model",
+                "stream": True,
+                "messages": [{"role": "user", "content": "NIK saya 3273011508950001."}],
+            },
+        )
+
+    assert response.status_code == 400
+    assert response.json() == error_payload
+    _assert_base_observability_headers(response.headers)
+    assert response.headers["X-IronVeil-Entities-Masked"] == "1"
+    assert vault.active_keys == []
+
+
+def test_chat_completions_stream_does_not_read_vault_when_upstream_returns_4xx() -> None:
+    get_calls = 0
+
+    class SpyGetVault(InMemoryVault):
+        async def get(self, request_id: str) -> dict[str, str]:
+            nonlocal get_calls
+            get_calls += 1
+            return await super().get(request_id)
+
+    vault = SpyGetVault()
+    error_payload = {"error": {"message": "Bad model", "type": "invalid_request_error"}}
+    app, vkey, _, _ = _build_proxy_app(
+        upstream=FakeUpstream(response=UpstreamResponse(status_code=400, payload=error_payload)),
+        vault=vault,
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "bad-model",
+                "stream": True,
+                "messages": [{"role": "user", "content": "NIK saya 3273011508950001."}],
+            },
+        )
+
+    assert response.status_code == 400
+    assert get_calls == 0
+    assert vault.active_keys == []
+
+
+def test_chat_completions_stream_closes_upstream_and_vault_when_vault_get_fails() -> None:
+    deleted_request_ids: list[str] = []
+
+    class FailingGetVault:
+        async def put(
+            self,
+            request_id: str,
+            mapping: dict[str, str],
+            ttl_seconds: int | None = None,
+        ) -> None:
+            return None
+
+        async def get(self, request_id: str) -> dict[str, str]:
+            raise VaultError("redis read timeout")
+
+        async def delete(self, request_id: str) -> None:
+            deleted_request_ids.append(request_id)
+
+    fake_upstream = FakeUpstream(
+        stream_lines=[
+            _sse_data_line("Halo <IV_NIK_1>"),
+            "data: [DONE]",
+        ]
+    )
+    app, vkey, _, _ = _build_proxy_app(upstream=fake_upstream, vault=FailingGetVault())
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "NIK saya 3273011508950001."}],
+            },
+        )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "privacy_engine_unavailable"
+    assert fake_upstream.stream_closed_count == 1
+    assert len(deleted_request_ids) == 1
+
+
+async def test_chat_completions_stream_cleans_up_if_disconnected_before_first_chunk() -> None:
+    vault = InMemoryVault()
+    fake_upstream = FakeUpstream(
+        stream_lines=[
+            _sse_data_line("Halo <IV_NIK_1>"),
+            "data: [DONE]",
+        ]
+    )
+    app, vkey, _, _ = _build_proxy_app(upstream=fake_upstream, vault=vault)
+    body = json.dumps(
+        {
+            "model": "gpt-4o-mini",
+            "stream": True,
+            "messages": [{"role": "user", "content": "NIK saya 3273011508950001."}],
+        }
+    ).encode("utf-8")
+
+    receive_messages: list[dict[str, Any]] = [
+        {"type": "http.request", "body": body, "more_body": False},
+        {"type": "http.disconnect"},
+    ]
+
+    async def receive() -> dict[str, Any]:
+        if receive_messages:
+            return receive_messages.pop(0)
+        return {"type": "http.disconnect"}
+
+    async def send(_message: MutableMapping[str, Any]) -> None:
+        return None
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/chat/completions",
+        "raw_path": b"/v1/chat/completions",
+        "query_string": b"",
+        "headers": [
+            (b"authorization", f"Bearer {vkey.raw}".encode()),
+            (b"content-type", b"application/json"),
+        ],
+    }
+
+    async with app.router.lifespan_context(app):
+        await app(scope, receive, send)
+
+    assert vault.active_keys == []
+    assert fake_upstream.stream_closed_count == 1

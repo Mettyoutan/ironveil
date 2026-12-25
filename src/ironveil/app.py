@@ -13,7 +13,8 @@ from typing import Any
 import asyncpg
 import redis.asyncio as redis
 from fastapi import FastAPI, Header, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from ironveil import __version__
 from ironveil.auth import PostgresTenantRepository, TenantAuthenticator, TenantRepository
@@ -26,7 +27,13 @@ from ironveil.privacy import (
     SecretBlockedError,
     rehydrate_chat_completion,
 )
-from ironveil.upstream import OpenAICompatibleUpstream, UpstreamClient, UpstreamError
+from ironveil.streaming import rehydrate_sse_stream
+from ironveil.upstream import (
+    OpenAICompatibleUpstream,
+    UpstreamClient,
+    UpstreamError,
+    UpstreamResponse,
+)
 from ironveil.vault import EphemeralVault, RedisVault, VaultError
 
 logger = logging.getLogger("ironveil")
@@ -240,8 +247,8 @@ def create_app(
     async def chat_completions(
         request: Request,
         authorization: str | None = Header(default=None),
-    ) -> JSONResponse:
-        """OpenAI-compatible non-streaming chat completions proxy."""
+    ) -> Response:
+        """OpenAI-compatible chat completions proxy (non-streaming and SSE streaming)."""
         request_id: str = request.state.request_id
         privacy_headers = _privacy_headers()
 
@@ -287,13 +294,15 @@ def create_app(
                 headers=privacy_headers,
             )
 
-        if payload.get("stream") is True:
+        raw_stream = payload.get("stream", False)
+        if not isinstance(raw_stream, bool):
             return _error_response(
                 status_code=400,
                 code="invalid_request_error",
-                message="Streaming responses are not yet supported.",
+                message="Field 'stream' must be a boolean.",
                 headers=privacy_headers,
             )
+        is_streaming = raw_stream
 
         raw_messages = payload.get("messages")
         if raw_messages is not None and not isinstance(raw_messages, list):
@@ -353,6 +362,21 @@ def create_app(
         vault: EphemeralVault = app.state.ephemeral_vault
         upstream: UpstreamClient = app.state.upstream_client
         vault_used = bool(mask_result.mapping)
+        cleanup_delegated = False
+
+        async def _cleanup_vault() -> None:
+            if not vault_used:
+                return
+            try:
+                await vault.delete(request_id)
+            except Exception as exc:
+                logger.warning(
+                    "ephemeral_vault_cleanup_failed request_id=%s tenant_id=%s error=%s",
+                    request_id,
+                    tenant.id,
+                    type(exc).__name__,
+                )
+
         try:
             if vault_used:
                 await vault.put(
@@ -364,21 +388,58 @@ def create_app(
             request.state.overhead_ms = max(
                 0, int((time.perf_counter() - request.state.started_at) * 1000)
             )
-            try:
-                upstream_response = await upstream.chat_completions(sanitized_payload)
-            except UpstreamError as exc:
-                logger.warning(
-                    "upstream_request_failed request_id=%s tenant_id=%s error=%s",
-                    request_id,
-                    tenant.id,
-                    exc,
+
+            if is_streaming:
+                upstream_result = await upstream.stream_chat_completions(sanitized_payload)
+                if isinstance(upstream_result, UpstreamResponse):
+                    return JSONResponse(
+                        status_code=upstream_result.status_code,
+                        content=upstream_result.payload,
+                        headers=privacy_headers,
+                    )
+
+                try:
+                    vault_get_started = time.perf_counter()
+                    stored_mapping = await vault.get(request_id) if vault_used else {}
+                    if vault_used:
+                        request.state.overhead_ms += int(
+                            (time.perf_counter() - vault_get_started) * 1000
+                        )
+                except BaseException:
+                    await upstream_result.aclose()
+                    raise
+
+                stream_cleaned = False
+
+                async def _cleanup_stream_resources() -> None:
+                    nonlocal stream_cleaned
+                    if stream_cleaned:
+                        return
+                    stream_cleaned = True
+                    try:
+                        await upstream_result.aclose()
+                    finally:
+                        await _cleanup_vault()
+
+                async def _event_stream() -> AsyncIterator[str]:
+                    try:
+                        async for event in rehydrate_sse_stream(
+                            upstream_result.lines, stored_mapping
+                        ):
+                            yield event
+                    finally:
+                        await _cleanup_stream_resources()
+
+                cleanup_delegated = True
+                return StreamingResponse(
+                    _event_stream(),
+                    status_code=upstream_result.status_code,
+                    media_type="text/event-stream",
+                    headers={**privacy_headers, "Cache-Control": "no-cache"},
+                    background=BackgroundTask(_cleanup_stream_resources),
                 )
-                return _error_response(
-                    status_code=502,
-                    code="upstream_error",
-                    message="Upstream Provider is unavailable or returned an error.",
-                    headers=privacy_headers,
-                )
+
+            upstream_response = await upstream.chat_completions(sanitized_payload)
 
             if vault_used:
                 stored_mapping = await vault.get(request_id)
@@ -392,6 +453,19 @@ def create_app(
             return JSONResponse(
                 status_code=upstream_response.status_code,
                 content=response_payload,
+                headers=privacy_headers,
+            )
+        except UpstreamError as exc:
+            logger.warning(
+                "upstream_request_failed request_id=%s tenant_id=%s error=%s",
+                request_id,
+                tenant.id,
+                type(exc).__name__,
+            )
+            return _error_response(
+                status_code=502,
+                code="upstream_error",
+                message="Upstream Provider is unavailable or returned an error.",
                 headers=privacy_headers,
             )
         except VaultError as exc:
@@ -408,16 +482,8 @@ def create_app(
                 headers=privacy_headers,
             )
         finally:
-            if vault_used:
-                try:
-                    await vault.delete(request_id)
-                except Exception as exc:
-                    logger.warning(
-                        "ephemeral_vault_cleanup_failed request_id=%s tenant_id=%s error=%s",
-                        request_id,
-                        tenant.id,
-                        type(exc).__name__,
-                    )
+            if not cleanup_delegated:
+                await _cleanup_vault()
 
     return app
 

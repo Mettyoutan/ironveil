@@ -69,7 +69,7 @@ Returned on every `/v1/chat/completions` response:
 
 | HTTP Status | `error.code` | Trigger |
 | :--- | :--- | :--- |
-| `400` | `invalid_request_error` | Malformed JSON body, non-object payload, or unsupported request parameter (e.g., `stream: true` before SSE support) |
+| `400` | `invalid_request_error` | Malformed JSON body, non-object payload, or invalid request parameter (e.g., non-boolean `stream` or non-array `messages`) |
 | `400` | `secret_blocked` | Secret detected and tenant has `strict_block_secrets = true` |
 | `400` | `prompt_injection_blocked` | Prompt injection classifier exceeds threshold (M3) |
 | `401` | `invalid_api_key` | Missing, unknown, or inactive Virtual Key |
