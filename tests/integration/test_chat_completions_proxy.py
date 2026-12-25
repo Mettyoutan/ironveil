@@ -429,3 +429,38 @@ def test_chat_completions_fails_closed_when_ephemeral_vault_write_fails() -> Non
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "privacy_engine_unavailable"
     assert upstream.received_payloads == []
+
+
+def test_chat_completions_cleans_vault_in_finally_when_vault_get_fails() -> None:
+    deleted_request_ids: list[str] = []
+
+    class FailingGetVault:
+        async def put(
+            self,
+            request_id: str,
+            mapping: dict[str, str],
+            ttl_seconds: int | None = None,
+        ) -> None:
+            return None
+
+        async def get(self, request_id: str) -> dict[str, str]:
+            raise VaultError("redis read timeout")
+
+        async def delete(self, request_id: str) -> None:
+            deleted_request_ids.append(request_id)
+
+    app, vkey, _, _ = _build_proxy_app(vault=FailingGetVault())
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "NIK saya 3273011508950001."}],
+            },
+        )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "privacy_engine_unavailable"
+    assert len(deleted_request_ids) == 1

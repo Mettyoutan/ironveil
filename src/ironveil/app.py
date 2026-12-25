@@ -339,15 +339,14 @@ def create_app(
 
         vault: EphemeralVault = app.state.ephemeral_vault
         upstream: UpstreamClient = app.state.upstream_client
-        vault_stored = False
+        vault_used = bool(mask_result.mapping)
         try:
-            if mask_result.mapping:
+            if vault_used:
                 await vault.put(
                     request_id,
                     mask_result.mapping,
                     ttl_seconds=cfg.vault_ttl_seconds,
                 )
-                vault_stored = True
 
             request.state.overhead_ms = max(
                 0, int((time.perf_counter() - request.state.started_at) * 1000)
@@ -368,7 +367,7 @@ def create_app(
                     headers=privacy_headers,
                 )
 
-            if vault_stored:
+            if vault_used:
                 stored_mapping = await vault.get(request_id)
                 response_payload = rehydrate_chat_completion(
                     upstream_response.payload,
@@ -396,7 +395,7 @@ def create_app(
                 headers=privacy_headers,
             )
         finally:
-            if vault_stored:
+            if vault_used:
                 try:
                     await vault.delete(request_id)
                 except Exception as exc:

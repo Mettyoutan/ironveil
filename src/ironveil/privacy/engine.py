@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -39,6 +39,20 @@ class PrivacyEngine(Protocol):
     ) -> MaskResult:
         """Mask Personal Data across all roles in messages[] and return a MaskResult."""
         ...
+
+
+def _transform_message_content(
+    message: dict[str, Any],
+    transform: Callable[[str], str],
+) -> None:
+    """Apply a string transform to OpenAI message content (plain string or multipart text)."""
+    content = message.get("content")
+    if isinstance(content, str):
+        message["content"] = transform(content)
+    elif isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                part["text"] = transform(part["text"])
 
 
 class DefaultPrivacyEngine:
@@ -89,15 +103,8 @@ class DefaultPrivacyEngine:
             return "".join(parts)
 
         for message in masked_messages:
-            if not isinstance(message, dict):
-                continue
-            content = message.get("content")
-            if isinstance(content, str):
-                message["content"] = mask_text(content)
-            elif isinstance(content, list):
-                for part in content:
-                    if isinstance(part, dict) and isinstance(part.get("text"), str):
-                        part["text"] = mask_text(part["text"])
+            if isinstance(message, dict):
+                _transform_message_content(message, mask_text)
 
         return MaskResult(
             messages=masked_messages,
@@ -139,14 +146,7 @@ def rehydrate_chat_completion(
         if not isinstance(choice, dict):
             continue
         message = choice.get("message")
-        if not isinstance(message, dict):
-            continue
-        content = message.get("content")
-        if isinstance(content, str):
-            message["content"] = rehydrate_text(content, mapping)
-        elif isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    part["text"] = rehydrate_text(part["text"], mapping)
+        if isinstance(message, dict):
+            _transform_message_content(message, lambda text: rehydrate_text(text, mapping))
 
     return restored

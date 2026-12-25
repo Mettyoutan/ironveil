@@ -47,6 +47,7 @@ def test_masks_valid_male_and_female_kemendagri_nik(engine: DefaultPrivacyEngine
         "3273013208950001",  # invalid day 32 (neither male 1-31 nor female 41-71)
         "3273017208950001",  # invalid female day 72 (> 71)
         "3273013002950001",  # invalid calendar date Feb 30
+        "3273012902950001",  # invalid Feb 29 on non-leap year 1995
         "3273011513950001",  # invalid month 13
         "3273011508950000",  # zero serial 0000
     ],

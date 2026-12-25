@@ -29,7 +29,7 @@ KEMENDAGRI_PROVINCE_CODES: frozenset[str] = frozenset(
 
 _MAX_DAY_BY_MONTH: dict[int, int] = {
     1: 31,
-    2: 29,
+    2: 28,
     3: 31,
     4: 30,
     5: 31,
@@ -91,6 +91,7 @@ def is_valid_kemendagri_nik(candidate: str) -> bool:
     district = candidate[4:6]
     day = int(candidate[6:8])
     month = int(candidate[8:10])
+    year_two_digit = int(candidate[10:12])
     serial = candidate[12:16]
 
     if province not in KEMENDAGRI_PROVINCE_CODES:
@@ -104,6 +105,8 @@ def is_valid_kemendagri_nik(candidate: str) -> bool:
     max_day = _MAX_DAY_BY_MONTH.get(month)
     if max_day is None:
         return False
+    if month == 2 and year_two_digit % 4 == 0:
+        max_day = 29
     return 1 <= day <= max_day
 
 
@@ -138,6 +141,8 @@ def _is_valid_card_iin(digits: str) -> bool:
         or digits.startswith("65")
         or 644 <= int(digits[:3]) <= 649
     ):
+        return True
+    if length in (16, 19) and digits.startswith("62"):
         return True
     return length == 16 and 3528 <= int(digits[:4]) <= 3589
 

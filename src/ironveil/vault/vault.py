@@ -9,14 +9,6 @@ class VaultError(Exception):
     """Raised when Ephemeral Vault operations fail."""
 
 
-class _AsyncRedisPipeline(Protocol):
-    def hset(self, name: str, mapping: dict[str, str]) -> Any: ...
-
-    def expire(self, name: str, time: int) -> Any: ...
-
-    async def execute(self) -> Any: ...
-
-
 class _AsyncRedisClient(Protocol):
     def pipeline(self) -> Any: ...
 
