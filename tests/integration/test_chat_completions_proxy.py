@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -508,11 +509,16 @@ def test_chat_completions_redacts_secrets_one_way_without_vault_or_rehydration()
 
     raw_nik = "3273011508950001"
     raw_secret = "sk-proj-TestFakeKey9a8b7c6d5e4f3g2h1i0j9k8l"
+    aws_secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
     request_body = {
         "model": "gpt-4o-mini",
         "messages": [
             {"role": "system", "content": f"Jangan pakai {raw_secret}."},
             {"role": "user", "content": f"NIK {raw_nik} error dengan {raw_secret}."},
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": f"Fallback secret={aws_secret}."}],
+            },
         ],
     }
 
@@ -526,10 +532,15 @@ def test_chat_completions_redacts_secrets_one_way_without_vault_or_rehydration()
     assert response.status_code == 200
     sent_text = str(upstream.received_payloads[0])
     assert raw_secret not in sent_text
+    assert aws_secret not in sent_text
     assert raw_nik not in sent_text
     assert upstream.received_payloads[0]["messages"] == [
         {"role": "system", "content": "Jangan pakai <REDACTED_SECRET_1>."},
         {"role": "user", "content": "NIK <IV_NIK_1> error dengan <REDACTED_SECRET_1>."},
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Fallback secret=<REDACTED_SECRET_2>."}],
+        },
     ]
 
     assert (
@@ -540,10 +551,34 @@ def test_chat_completions_redacts_secrets_one_way_without_vault_or_rehydration()
     assert vault.active_keys == []
     _assert_base_observability_headers(response.headers)
     assert response.headers["X-IronVeil-Entities-Masked"] == "1"
-    assert response.headers["X-IronVeil-Secrets-Redacted"] == "2"
+    assert response.headers["X-IronVeil-Secrets-Redacted"] == "3"
 
 
-def test_chat_completions_blocks_secret_with_400_when_strict_block_secrets_enabled() -> None:
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [
+            {
+                "role": "user",
+                "content": "DB URL postgres://admin:S3cr3tPass99@db.internal:5432/app",
+            }
+        ],
+        [
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Gunakan wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                    }
+                ],
+            }
+        ],
+    ],
+)
+def test_chat_completions_blocks_secret_with_400_when_strict_block_secrets_enabled(
+    messages: list[dict[str, Any]],
+) -> None:
     vault = InMemoryVault()
     app, vkey, upstream, _ = _build_proxy_app(
         strict_block_secrets=True,
@@ -556,12 +591,7 @@ def test_chat_completions_blocks_secret_with_400_when_strict_block_secrets_enabl
             headers={"Authorization": f"Bearer {vkey.raw}"},
             json={
                 "model": "gpt-4o-mini",
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": "DB URL postgres://admin:S3cr3tPass99@db.internal:5432/app",
-                    }
-                ],
+                "messages": messages,
             },
         )
 

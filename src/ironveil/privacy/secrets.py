@@ -1,30 +1,38 @@
-"""Deterministic Secret detection using known credential prefixes and Shannon entropy."""
+"""Deterministic Secret detection using known prefixes and Shannon entropy."""
 
 from __future__ import annotations
 
 import math
 import re
 from collections import Counter
+from typing import NamedTuple
 
-from ironveil.privacy.deterministic import DetectedSpan, resolve_overlaps
+from ironveil.privacy.deterministic import SECRET_ENTITY_TYPE, DetectedSpan, resolve_overlaps
 
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
-# Structured & known-prefix secret patterns: (pattern, capture_group_index, score).
-_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], int, float], ...] = (
+
+class _SecretPattern(NamedTuple):
+    pattern: re.Pattern[str]
+    group_idx: int
+    score: float
+
+
+# Structured & known-prefix Secret patterns.
+_SECRET_PATTERNS: tuple[_SecretPattern, ...] = (
     # PEM private key block
-    (
+    _SecretPattern(
         re.compile(
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
         ),
         0,
         1.0,
     ),
-    # Database / cache / broker connection URI containing credentials (user:password@ or :password@)
-    (
+    # Database / cache / broker connection URI containing a Secret (user:password@ or :password@)
+    _SecretPattern(
         re.compile(
             r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|"
             r"redis|rediss|amqp|amqps|mssql|sqlserver)://"
@@ -34,7 +42,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], int, float], ...] = (
         0.98,
     ),
     # JSON Web Token (three base64url segments with JSON header & payload)
-    (
+    _SecretPattern(
         re.compile(
             r"(?<![A-Za-z0-9_-])"
             r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}"
@@ -43,14 +51,14 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], int, float], ...] = (
         0,
         0.97,
     ),
-    # HTTP Bearer token (redact the token value while preserving 'Bearer ')
-    (
+    # HTTP Bearer token (redact the Secret value while preserving 'Bearer ')
+    _SecretPattern(
         re.compile(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{20,})"),
         1,
         0.95,
     ),
-    # Known API key / token prefixes
-    (
+    # Known Secret prefixes
+    _SecretPattern(
         re.compile(
             r"(?<![A-Za-z0-9_-])(?:"
             r"sk-(?:proj-|svcacct-|ant-api\d+-|live_|test_)?[A-Za-z0-9_-]{20,}|"
@@ -73,7 +81,8 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], int, float], ...] = (
 _DEFAULT_MIN_ENTROPY_LENGTH = 20
 _DEFAULT_ENTROPY_THRESHOLD = 4.0
 _HEX_MIN_LENGTH = 32
-_HEX_ENTROPY_THRESHOLD = 3.5
+_HEX_ENTROPY_OFFSET = 0.5
+_SINGLE_CASE_ALNUM_MIN_LENGTH = 24
 
 
 def shannon_entropy(value: str) -> float:
@@ -91,7 +100,7 @@ def _is_high_entropy_secret(
     min_length: int,
     entropy_threshold: float,
 ) -> bool:
-    """Return True when a token looks like a random high-entropy secret, not prose."""
+    """Return True when a token looks like a random high-entropy Secret, not prose."""
     if len(token) < min_length:
         return False
     if _UUID_RE.match(token):
@@ -102,19 +111,25 @@ def _is_high_entropy_secret(
     has_upper = any(ch.isupper() for ch in token)
 
     # Purely numeric strings (NIK, NPWP, card numbers, order IDs) or purely alphabetic words
-    # (Indonesian/English prose, CamelCase/snake_case identifiers) are not entropy secrets.
+    # (Indonesian/English prose, CamelCase/snake_case identifiers) are not entropy Secrets.
     if not has_digit or not (has_lower or has_upper):
         return False
 
     entropy = shannon_entropy(token)
     if _HEX_RE.match(token):
-        return len(token) >= _HEX_MIN_LENGTH and entropy >= _HEX_ENTROPY_THRESHOLD
+        hex_min_length = max(_HEX_MIN_LENGTH, min_length)
+        hex_threshold = entropy_threshold - _HEX_ENTROPY_OFFSET
+        return len(token) >= hex_min_length and entropy >= hex_threshold
 
-    # Require mixed case + digits for general alphanumeric tokens to avoid prose/ID false positives.
-    if not (has_lower and has_upper):
-        return False
+    if has_lower and has_upper:
+        return entropy >= entropy_threshold
 
-    return entropy >= entropy_threshold
+    # Single-case alphanumeric Secrets (e.g. base32 uppercase or lowercase+digit random strings)
+    # without word separators ('_', '-', '/').
+    if token.isalnum() and len(token) >= max(_SINGLE_CASE_ALNUM_MIN_LENGTH, min_length):
+        return entropy >= entropy_threshold
+
+    return False
 
 
 class SecretDetector:
@@ -128,10 +143,18 @@ class SecretDetector:
     ) -> None:
         self._min_entropy_length = min_entropy_length
         self._entropy_threshold = entropy_threshold
-        # Splits on '=' in key=value while still allowing trailing base64 '=' / '==' padding.
-        self._entropy_token_re = re.compile(
-            rf"(?<![A-Za-z0-9_+-])[A-Za-z0-9_+-]{{{min_entropy_length},}}={{0,2}}(?![A-Za-z0-9_+-])"
-        )
+        # Splits on '=' in key=value while allowing internal '/' (base64) and trailing '=' padding.
+        if min_entropy_length >= 2:
+            inner_min = min_entropy_length - 2
+            self._entropy_token_re = re.compile(
+                rf"(?<![A-Za-z0-9_+/-])[A-Za-z0-9_+-][A-Za-z0-9_+/-]{{{inner_min},}}"
+                rf"[A-Za-z0-9_+-]={{0,2}}(?![A-Za-z0-9_+/-])"
+            )
+        else:
+            self._entropy_token_re = re.compile(
+                rf"(?<![A-Za-z0-9_+/-])[A-Za-z0-9_+-]{{{min_entropy_length},}}"
+                rf"={{0,2}}(?![A-Za-z0-9_+/-])"
+            )
 
     def detect(self, text: str) -> list[DetectedSpan]:
         """Detect non-overlapping Secret spans in a single text string."""
@@ -140,21 +163,24 @@ class SecretDetector:
 
         candidates: list[DetectedSpan] = []
 
-        for pattern, group_idx, score in _SECRET_PATTERNS:
-            for match in pattern.finditer(text):
-                start, end = match.span(group_idx)
+        for spec in _SECRET_PATTERNS:
+            for match in spec.pattern.finditer(text):
+                start, end = match.span(spec.group_idx)
                 candidates.append(
                     DetectedSpan(
-                        entity_type="SECRET",
+                        entity_type=SECRET_ENTITY_TYPE,
                         start=start,
                         end=end,
-                        score=score,
+                        score=spec.score,
                         text=text[start:end],
                     )
                 )
 
         for match in self._entropy_token_re.finditer(text):
             token = match.group(0)
+            # Avoid matching URL/host paths like 'example.com/v1/...' or 'localhost:8080/v1/...'.
+            if "/" in token and match.start() > 0 and text[match.start() - 1] in (".", ":"):
+                continue
             if _is_high_entropy_secret(
                 token,
                 min_length=self._min_entropy_length,
@@ -162,7 +188,7 @@ class SecretDetector:
             ):
                 candidates.append(
                     DetectedSpan(
-                        entity_type="SECRET",
+                        entity_type=SECRET_ENTITY_TYPE,
                         start=match.start(),
                         end=match.end(),
                         score=0.85,

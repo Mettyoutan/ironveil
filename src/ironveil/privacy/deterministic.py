@@ -16,14 +16,44 @@ from presidio_analyzer.nlp_engine import NlpArtifacts, NlpEngine
 # Official Kemendagri 2-digit Indonesian province codes (38 provinces).
 KEMENDAGRI_PROVINCE_CODES: frozenset[str] = frozenset(
     {
-        "11", "12", "13", "14", "15", "16", "17", "18", "19",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19",
         "21",
-        "31", "32", "33", "34", "35", "36",
-        "51", "52", "53",
-        "61", "62", "63", "64", "65",
-        "71", "72", "73", "74", "75", "76",
-        "81", "82",
-        "91", "92", "93", "94", "95", "96",
+        "31",
+        "32",
+        "33",
+        "34",
+        "35",
+        "36",
+        "51",
+        "52",
+        "53",
+        "61",
+        "62",
+        "63",
+        "64",
+        "65",
+        "71",
+        "72",
+        "73",
+        "74",
+        "75",
+        "76",
+        "81",
+        "82",
+        "91",
+        "92",
+        "93",
+        "94",
+        "95",
+        "96",
     }
 )
 
@@ -130,16 +160,12 @@ def _is_valid_card_iin(digits: str) -> bool:
     length = len(digits)
     if digits.startswith("4") and length in (13, 16, 19):
         return True
-    if length == 16 and (
-        51 <= int(digits[:2]) <= 55 or 2221 <= int(digits[:4]) <= 2720
-    ):
+    if length == 16 and (51 <= int(digits[:2]) <= 55 or 2221 <= int(digits[:4]) <= 2720):
         return True
     if length == 15 and digits[:2] in ("34", "37"):
         return True
     if length == 16 and (
-        digits.startswith("6011")
-        or digits.startswith("65")
-        or 644 <= int(digits[:3]) <= 649
+        digits.startswith("6011") or digits.startswith("65") or 644 <= int(digits[:3]) <= 649
     ):
         return True
     if length in (16, 19) and digits.startswith("62"):
@@ -374,12 +400,15 @@ def _is_suppressed_by_negative_context(text: str, start: int, entity_type: str) 
     return not (pos_matches and pos_matches[-1].start() >= last_neg_pos)
 
 
+SECRET_ENTITY_TYPE = "SECRET"
+
+
 def resolve_overlaps(spans: list[DetectedSpan]) -> list[DetectedSpan]:
     """Resolve overlapping spans deterministically (Secret > higher score > longer > priority)."""
     ordered = sorted(
         spans,
         key=lambda s: (
-            0 if s.entity_type == "SECRET" else 1,
+            0 if s.entity_type == SECRET_ENTITY_TYPE else 1,
             -s.score,
             -(s.end - s.start),
             -_ENTITY_PRIORITY.get(s.entity_type, 0),

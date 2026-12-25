@@ -315,7 +315,7 @@ def create_app(
                     ),
                     timeout=cfg.privacy_timeout_seconds,
                 )
-            except SecretBlockedError:
+            except SecretBlockedError as exc:
                 logger.info(
                     "secret_blocked request_id=%s tenant_id=%s",
                     request_id,
@@ -324,10 +324,7 @@ def create_app(
                 return _error_response(
                     status_code=400,
                     code="secret_blocked",
-                    message=(
-                        "Request blocked because a Secret was detected "
-                        "and strict_block_secrets is enabled."
-                    ),
+                    message=str(exc),
                     headers=privacy_headers,
                 )
             except (TimeoutError, PrivacyEngineUnavailableError, Exception) as exc:

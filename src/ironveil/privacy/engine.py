@@ -8,10 +8,17 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from ironveil.privacy.deterministic import DeterministicIndonesianDetector, resolve_overlaps
+from ironveil.privacy.deterministic import (
+    SECRET_ENTITY_TYPE,
+    DeterministicIndonesianDetector,
+    resolve_overlaps,
+)
 from ironveil.privacy.secrets import SecretDetector
 
 _PLACEHOLDER_PATTERN = re.compile(r"<IV_[A-Z0-9_]+_\d+>", re.IGNORECASE)
+SECRET_BLOCKED_MESSAGE = (
+    "Request blocked because a Secret was detected and strict_block_secrets is enabled."
+)
 
 
 class PrivacyEngineUnavailableError(Exception):
@@ -20,6 +27,9 @@ class PrivacyEngineUnavailableError(Exception):
 
 class SecretBlockedError(Exception):
     """Raised when a Secret is detected and strict_block_secrets is enabled (HTTP 400)."""
+
+    def __init__(self, message: str = SECRET_BLOCKED_MESSAGE) -> None:
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -86,7 +96,7 @@ class DefaultPrivacyEngine:
         total_masked = 0
         secrets_redacted = 0
 
-        def mask_text(text: str) -> str:
+        def sanitize_text(text: str) -> str:
             nonlocal total_masked, secrets_redacted
             personal_data_spans = self._detector.detect(text)
             secret_spans = self._secret_detector.detect(text)
@@ -99,12 +109,9 @@ class DefaultPrivacyEngine:
             cursor = 0
             for span in spans:
                 parts.append(text[cursor : span.start])
-                if span.entity_type == "SECRET":
+                if span.entity_type == SECRET_ENTITY_TYPE:
                     if strict_block_secrets:
-                        raise SecretBlockedError(
-                            "Request blocked because a Secret was detected "
-                            "and strict_block_secrets is enabled."
-                        )
+                        raise SecretBlockedError()
                     marker = secret_to_marker.get(span.text)
                     if marker is None:
                         next_secret_idx = len(secret_to_marker) + 1
@@ -132,7 +139,7 @@ class DefaultPrivacyEngine:
 
         for message in masked_messages:
             if isinstance(message, dict):
-                _transform_message_content(message, mask_text)
+                _transform_message_content(message, sanitize_text)
 
         return MaskResult(
             messages=masked_messages,
