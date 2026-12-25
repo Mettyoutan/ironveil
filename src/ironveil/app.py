@@ -12,7 +12,7 @@ from typing import Any
 
 import asyncpg
 import redis.asyncio as redis
-from fastapi import FastAPI, Header, Request
+from fastapi import FastAPI, Header, Request, Response
 from fastapi.responses import JSONResponse
 
 from ironveil import __version__
@@ -32,10 +32,13 @@ def _configure_logging(level: str) -> None:
     )
 
 
-def _observability_headers(request_id: str, overhead_ms: int) -> dict[str, str]:
+def _privacy_headers(
+    entities_masked: int = 0,
+    secrets_redacted: int = 0,
+) -> dict[str, str]:
     return {
-        "X-IronVeil-Request-Id": request_id,
-        "X-IronVeil-Overhead-Ms": str(max(0, overhead_ms)),
+        "X-IronVeil-Entities-Masked": str(max(0, entities_masked)),
+        "X-IronVeil-Secrets-Redacted": str(max(0, secrets_redacted)),
     }
 
 
@@ -43,8 +46,7 @@ def _error_response(
     status_code: int,
     code: str,
     message: str,
-    request_id: str,
-    overhead_ms: int,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
@@ -52,10 +54,11 @@ def _error_response(
             "error": {
                 "message": message,
                 "type": "ironveil_error",
+                "param": None,
                 "code": code,
             }
         },
-        headers=_observability_headers(request_id, overhead_ms),
+        headers=headers,
     )
 
 
@@ -156,6 +159,27 @@ def create_app(
     )
     app.state.settings = cfg
 
+    @app.middleware("http")
+    async def attach_observability_headers(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        request_id = str(uuid.uuid4())
+        started_at = time.perf_counter()
+        request.state.request_id = request_id
+        request.state.started_at = started_at
+        request.state.overhead_ms = None
+
+        response = await call_next(request)
+        overhead_ms = (
+            request.state.overhead_ms
+            if request.state.overhead_ms is not None
+            else int((time.perf_counter() - started_at) * 1000)
+        )
+        response.headers["X-IronVeil-Request-Id"] = request_id
+        response.headers["X-IronVeil-Overhead-Ms"] = str(max(0, overhead_ms))
+        return response
+
     @app.get("/health")
     async def health() -> dict[str, str]:
         """Liveness probe: confirms the API process is running."""
@@ -195,11 +219,8 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> JSONResponse:
         """OpenAI-compatible non-streaming chat completions proxy."""
-        request_id = str(uuid.uuid4())
-        started_at = time.perf_counter()
-
-        def elapsed_ms() -> int:
-            return max(0, int((time.perf_counter() - started_at) * 1000))
+        request_id: str = request.state.request_id
+        privacy_headers = _privacy_headers()
 
         authenticator: TenantAuthenticator = app.state.authenticator
         try:
@@ -214,8 +235,7 @@ def create_app(
                 status_code=503,
                 code="service_unavailable",
                 message="Authentication store is temporarily unavailable.",
-                request_id=request_id,
-                overhead_ms=elapsed_ms(),
+                headers=privacy_headers,
             )
 
         if tenant is None:
@@ -223,8 +243,7 @@ def create_app(
                 status_code=401,
                 code="invalid_api_key",
                 message="Invalid or inactive Virtual Key.",
-                request_id=request_id,
-                overhead_ms=elapsed_ms(),
+                headers=privacy_headers,
             )
 
         try:
@@ -234,8 +253,7 @@ def create_app(
                 status_code=400,
                 code="invalid_request_error",
                 message="Request body must be valid JSON.",
-                request_id=request_id,
-                overhead_ms=elapsed_ms(),
+                headers=privacy_headers,
             )
 
         if not isinstance(payload, dict):
@@ -243,8 +261,7 @@ def create_app(
                 status_code=400,
                 code="invalid_request_error",
                 message="Request body must be a JSON object.",
-                request_id=request_id,
-                overhead_ms=elapsed_ms(),
+                headers=privacy_headers,
             )
 
         if payload.get("stream") is True:
@@ -252,11 +269,12 @@ def create_app(
                 status_code=400,
                 code="invalid_request_error",
                 message="Streaming responses are not yet supported.",
-                request_id=request_id,
-                overhead_ms=elapsed_ms(),
+                headers=privacy_headers,
             )
 
-        overhead_ms = elapsed_ms()
+        request.state.overhead_ms = max(
+            0, int((time.perf_counter() - request.state.started_at) * 1000)
+        )
         upstream: UpstreamClient = app.state.upstream_client
         try:
             upstream_response = await upstream.chat_completions(payload)
@@ -271,14 +289,13 @@ def create_app(
                 status_code=502,
                 code="upstream_error",
                 message="Upstream Provider is unavailable or returned an error.",
-                request_id=request_id,
-                overhead_ms=overhead_ms,
+                headers=privacy_headers,
             )
 
         return JSONResponse(
             status_code=upstream_response.status_code,
             content=upstream_response.payload,
-            headers=_observability_headers(request_id, overhead_ms),
+            headers=privacy_headers,
         )
 
     return app

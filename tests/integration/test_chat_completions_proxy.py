@@ -60,7 +60,7 @@ def _build_proxy_app(
     return app, vkey, fake_upstream
 
 
-def _assert_observability_headers(headers: object) -> None:
+def _assert_base_observability_headers(headers: object) -> None:
     request_id = headers.get("X-IronVeil-Request-Id")  # type: ignore[union-attr]
     assert request_id is not None
     parsed_uuid = uuid.UUID(request_id)
@@ -69,6 +69,12 @@ def _assert_observability_headers(headers: object) -> None:
     overhead_ms = headers.get("X-IronVeil-Overhead-Ms")  # type: ignore[union-attr]
     assert overhead_ms is not None
     assert int(overhead_ms) >= 0
+
+
+def _assert_observability_headers(headers: object) -> None:
+    _assert_base_observability_headers(headers)
+    assert headers.get("X-IronVeil-Entities-Masked") == "0"  # type: ignore[union-attr]
+    assert headers.get("X-IronVeil-Secrets-Redacted") == "0"  # type: ignore[union-attr]
 
 
 def test_chat_completions_succeeds_with_valid_virtual_key() -> None:
@@ -121,6 +127,7 @@ def test_chat_completions_rejects_missing_malformed_or_unknown_virtual_key(
     body = response.json()
     assert body["error"]["code"] == "invalid_api_key"
     assert body["error"]["type"] == "ironveil_error"
+    assert body["error"]["param"] is None
     assert upstream.received_payloads == []
     _assert_observability_headers(response.headers)
 
@@ -226,3 +233,49 @@ def test_chat_completions_returns_503_when_auth_store_unavailable() -> None:
     assert response.json()["error"]["code"] == "service_unavailable"
     assert upstream.received_payloads == []
     _assert_observability_headers(response.headers)
+
+
+def test_non_iv_bearer_token_rejected_before_hitting_repository() -> None:
+    class CountingTenantRepo:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get_by_key_hash(self, key_hash: str) -> Tenant | None:
+            self.calls += 1
+            return None
+
+    repo = CountingTenantRepo()
+    upstream = FakeUpstream(
+        response=UpstreamResponse(status_code=200, payload=_sample_completion())
+    )
+    app = create_app(
+        settings=_make_settings(),
+        readiness_checks={},
+        tenant_repository=repo,
+        upstream_client=upstream,
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer sk-not-ironveil-key"},
+            json={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "halo"}]},
+        )
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "invalid_api_key"
+    assert repo.calls == 0
+    _assert_observability_headers(response.headers)
+
+
+def test_observability_headers_attached_to_health_and_404_responses() -> None:
+    app, _, _ = _build_proxy_app()
+
+    with TestClient(app) as client:
+        health_response = client.get("/health")
+        not_found_response = client.get("/v1/does-not-exist")
+
+    assert health_response.status_code == 200
+    _assert_base_observability_headers(health_response.headers)
+    assert not_found_response.status_code == 404
+    _assert_base_observability_headers(not_found_response.headers)

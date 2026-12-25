@@ -14,7 +14,9 @@ def extract_bearer_virtual_key(authorization: str | None) -> str | None:
     if len(parts) != 2 or parts[0].lower() != "bearer":
         return None
     raw_key = parts[1].strip()
-    return raw_key or None
+    if not raw_key or not raw_key.startswith("iv_"):
+        return None
+    return raw_key
 
 
 class TenantAuthenticator:
