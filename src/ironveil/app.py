@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
 import asyncpg
 import redis.asyncio as redis
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
 from ironveil import __version__
+from ironveil.auth import PostgresTenantRepository, TenantAuthenticator, TenantRepository
 from ironveil.config import Settings, get_settings
+from ironveil.upstream import OpenAICompatibleUpstream, UpstreamClient, UpstreamError
 
 logger = logging.getLogger("ironveil")
 
@@ -28,9 +32,38 @@ def _configure_logging(level: str) -> None:
     )
 
 
+def _observability_headers(request_id: str, overhead_ms: int) -> dict[str, str]:
+    return {
+        "X-IronVeil-Request-Id": request_id,
+        "X-IronVeil-Overhead-Ms": str(max(0, overhead_ms)),
+    }
+
+
+def _error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    request_id: str,
+    overhead_ms: int,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "error": {
+                "message": message,
+                "type": "ironveil_error",
+                "code": code,
+            }
+        },
+        headers=_observability_headers(request_id, overhead_ms),
+    )
+
+
 def create_app(
     settings: Settings | None = None,
     readiness_checks: dict[str, ReadinessCheck] | None = None,
+    tenant_repository: TenantRepository | None = None,
+    upstream_client: UpstreamClient | None = None,
 ) -> FastAPI:
     """Create and configure the IronVeil FastAPI application.
 
@@ -41,53 +74,78 @@ def create_app(
     readiness_checks:
         Optional mapping of component name -> async health probe returning bool.
         When omitted, real PostgreSQL and Redis probes are initialized in lifespan.
+    tenant_repository:
+        Optional TenantRepository adapter (defaults to PostgreSQL in lifespan).
+    upstream_client:
+        Optional UpstreamClient adapter (defaults to OpenAICompatibleUpstream in lifespan).
     """
     cfg = settings or get_settings()
     _configure_logging(cfg.log_level)
 
     @asynccontextmanager
     async def lifespan(instance: FastAPI) -> AsyncIterator[None]:
+        pg_pool: asyncpg.Pool | None = None
+        redis_client: redis.Redis | None = None
+        created_upstream: UpstreamClient | None = None
+
         if readiness_checks is not None:
             instance.state.readiness_checks = readiness_checks
-            yield
-            return
+        else:
+            redis_client = redis.from_url(cfg.redis_url, decode_responses=True)
+            try:
+                pg_pool = await asyncpg.create_pool(
+                    dsn=cfg.database_url.get_secret_value(),
+                    min_size=1,
+                    max_size=10,
+                    command_timeout=cfg.readiness_timeout_seconds,
+                    timeout=cfg.readiness_timeout_seconds,
+                )
+            except Exception as exc:
+                logger.warning("postgres pool unavailable at startup: %s", type(exc).__name__)
 
-        pg_pool: asyncpg.Pool | None = None
-        redis_client = redis.from_url(cfg.redis_url, decode_responses=True)
+            instance.state.pg_pool = pg_pool
+            instance.state.redis_client = redis_client
 
-        try:
-            pg_pool = await asyncpg.create_pool(
-                dsn=cfg.database_url.get_secret_value(),
-                min_size=1,
-                max_size=10,
-                command_timeout=cfg.readiness_timeout_seconds,
-                timeout=cfg.readiness_timeout_seconds,
+            async def check_postgres() -> bool:
+                if pg_pool is None:
+                    return False
+                async with pg_pool.acquire() as conn:
+                    result = await conn.fetchval("SELECT 1")
+                    return result == 1
+
+            async def check_redis() -> bool:
+                return bool(await redis_client.ping())
+
+            instance.state.readiness_checks = {
+                "postgres": check_postgres,
+                "redis": check_redis,
+            }
+
+        repo = (
+            tenant_repository
+            if tenant_repository is not None
+            else PostgresTenantRepository(pg_pool)
+        )
+        instance.state.tenant_repository = repo
+        instance.state.authenticator = TenantAuthenticator(repo)
+
+        if upstream_client is not None:
+            instance.state.upstream_client = upstream_client
+        else:
+            created_upstream = OpenAICompatibleUpstream(
+                base_url=cfg.upstream_base_url,
+                api_key=cfg.upstream_api_key.get_secret_value(),
+                timeout_seconds=cfg.upstream_timeout_seconds,
             )
-        except Exception as exc:
-            logger.warning("postgres pool unavailable at startup: %s", type(exc).__name__)
-
-        instance.state.pg_pool = pg_pool
-        instance.state.redis_client = redis_client
-
-        async def check_postgres() -> bool:
-            if pg_pool is None:
-                return False
-            async with pg_pool.acquire() as conn:
-                result = await conn.fetchval("SELECT 1")
-                return result == 1
-
-        async def check_redis() -> bool:
-            return bool(await redis_client.ping())
-
-        instance.state.readiness_checks = {
-            "postgres": check_postgres,
-            "redis": check_redis,
-        }
+            instance.state.upstream_client = created_upstream
 
         try:
             yield
         finally:
-            await redis_client.aclose()
+            if created_upstream is not None:
+                await created_upstream.aclose()
+            if redis_client is not None:
+                await redis_client.aclose()
             if pg_pool is not None:
                 await asyncio.wait_for(pg_pool.close(), timeout=5.0)
 
@@ -130,6 +188,98 @@ def create_app(
             "checks": details,
         }
         return JSONResponse(status_code=status_code, content=body)
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        """OpenAI-compatible non-streaming chat completions proxy."""
+        request_id = str(uuid.uuid4())
+        started_at = time.perf_counter()
+
+        def elapsed_ms() -> int:
+            return max(0, int((time.perf_counter() - started_at) * 1000))
+
+        authenticator: TenantAuthenticator = app.state.authenticator
+        try:
+            tenant = await authenticator.authenticate(authorization)
+        except Exception as exc:
+            logger.warning(
+                "tenant_auth_store_error request_id=%s error=%s",
+                request_id,
+                type(exc).__name__,
+            )
+            return _error_response(
+                status_code=503,
+                code="service_unavailable",
+                message="Authentication store is temporarily unavailable.",
+                request_id=request_id,
+                overhead_ms=elapsed_ms(),
+            )
+
+        if tenant is None:
+            return _error_response(
+                status_code=401,
+                code="invalid_api_key",
+                message="Invalid or inactive Virtual Key.",
+                request_id=request_id,
+                overhead_ms=elapsed_ms(),
+            )
+
+        try:
+            payload = await request.json()
+        except ValueError:
+            return _error_response(
+                status_code=400,
+                code="invalid_request_error",
+                message="Request body must be valid JSON.",
+                request_id=request_id,
+                overhead_ms=elapsed_ms(),
+            )
+
+        if not isinstance(payload, dict):
+            return _error_response(
+                status_code=400,
+                code="invalid_request_error",
+                message="Request body must be a JSON object.",
+                request_id=request_id,
+                overhead_ms=elapsed_ms(),
+            )
+
+        if payload.get("stream") is True:
+            return _error_response(
+                status_code=400,
+                code="invalid_request_error",
+                message="Streaming responses are not yet supported.",
+                request_id=request_id,
+                overhead_ms=elapsed_ms(),
+            )
+
+        overhead_ms = elapsed_ms()
+        upstream: UpstreamClient = app.state.upstream_client
+        try:
+            upstream_response = await upstream.chat_completions(payload)
+        except UpstreamError as exc:
+            logger.warning(
+                "upstream_request_failed request_id=%s tenant_id=%s error=%s",
+                request_id,
+                tenant.id,
+                exc,
+            )
+            return _error_response(
+                status_code=502,
+                code="upstream_error",
+                message="Upstream Provider is unavailable or returned an error.",
+                request_id=request_id,
+                overhead_ms=overhead_ms,
+            )
+
+        return JSONResponse(
+            status_code=upstream_response.status_code,
+            content=upstream_response.payload,
+            headers=_observability_headers(request_id, overhead_ms),
+        )
 
     return app
 
