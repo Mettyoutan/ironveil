@@ -1,0 +1,34 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: ironveil-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ironveil}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ironveil}
+      POSTGRES_DB: ${POSTGRES_DB:-ironveil}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - ironveil_pgdata:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ironveil} -d ${POSTGRES_DB:-ironveil}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: ironveil-redis
+    # RAM-only Ephemeral Vault: disable RDB snapshots and AOF persistence
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  ironveil_pgdata:

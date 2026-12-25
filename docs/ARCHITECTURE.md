@@ -1,0 +1,224 @@
+# IronVeil — Technical Architecture Blueprint
+
+**Version:** 1.0 (Milestone 1–4 Blueprint)  
+**Stack:** Python 3.12 · FastAPI · httpx · PostgreSQL · Redis · ONNX Runtime  
+**Scope:** Drop-in OpenAI-compatible LLM reverse proxy for UU PDP (No. 27/2022) privacy masking, secret redaction, prompt security, and FinOps cost routing.
+
+---
+
+## 1. System Overview & Request Lifecycle
+
+```mermaid
+flowchart LR
+    Client["Client App (OpenAI SDK)"] -->|POST /v1/chat/completions| Auth["Tenant Auth (Virtual Key)"]
+    Auth -->|401 Invalid| Client
+    Auth --> Privacy["Privacy Engine (Layer 1 + Layer 2)"]
+    Privacy -->|Timeout / Error: 503 Fail-Closed| Client
+    Privacy -->|Strict Secret / Injection: 400| Client
+    Privacy -->|Store Mapping TTL| Vault["Ephemeral Vault (Redis)"]
+    Privacy -->|Masked Payload| Upstream["Upstream Adapter (OpenAI-Compatible)"]
+    Upstream -->|Non-stream / SSE Stream| Rehydrator["Stream Rehydrator (Sliding Window)"]
+    Vault -->|Fetch & Delete Mapping| Rehydrator
+    Rehydrator -->|Rehydrated Response| Client
+    Rehydrator -.->|Non-PII Event| Audit["Audit Logger (PostgreSQL)"]
+```
+
+### Core Invariants
+1. **Zero Raw Personal Data Egress:** Personal Data detected by the Privacy Engine must never leave IronVeil to an Upstream Provider. Masking and Redaction apply to **all message roles** in `messages[]` (including `system`, `user`, and `assistant`).
+2. **Zero Raw Personal Data Persistence:** PostgreSQL `audit_logs` must never store raw prompts, responses, or Personal Data values—only entity type counts and metadata.
+3. **Fail-Closed Privacy Gate:** If any detector times out or raises an unexpected error, IronVeil rejects the request with `HTTP 503` rather than forwarding raw text.
+4. **Irreversible Secret Redaction:** Detected Secrets are replaced with `<REDACTED_SECRET_N>` (never stored in the Ephemeral Vault, never rehydrated), or hard-blocked with `HTTP 400` when the tenant enables `strict_block_secrets`.
+5. **Best-Effort Audit on All Outcomes:** Every terminal outcome (`allowed`, `masked`, `blocked_*`, `rate_limited`, `fail_closed`, `upstream_error`) emits an Audit Record. If writing `audit_logs` fails due to a transient Postgres error after a response is safely processed, IronVeil emits a structured non-PII error log rather than failing the already-protected response.
+
+---
+
+## 2. HTTP API Contract
+
+### Endpoints
+| Method | Path | Purpose | Milestone |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/v1/chat/completions` | OpenAI-compatible chat completions (`stream: false` and `stream: true` SSE) | M1 |
+| `GET` | `/health` | Liveness check (process up) | M1 |
+| `GET` | `/ready` | Readiness check (Redis, Postgres, and Privacy Engine ready) | M1 |
+| `GET` | `/inspector` | Thin HTML Live Redaction Inspector (dev/demo only, gated by env flag) | M2 |
+
+### Authentication
+- Header: `Authorization: Bearer iv_<random_token>`
+- IronVeil hashes the incoming bearer token with SHA-256 and looks up `tenants.api_key_hash`.
+- Upstream provider credentials live exclusively in IronVeil server configuration (`UPSTREAM_BASE_URL`, `UPSTREAM_API_KEY`).
+
+### Response Headers (Observability)
+Returned on every `/v1/chat/completions` response:
+- `X-IronVeil-Request-Id`: UUIDv4 for tracing and audit correlation.
+- `X-IronVeil-Entities-Masked`: Integer count of masked Personal Data spans (never values).
+- `X-IronVeil-Secrets-Redacted`: Integer count of redacted Secrets.
+- `X-IronVeil-Overhead-Ms`: Proxy ingress processing time in milliseconds.
+- `X-IronVeil-Model-Routed`: Actual upstream model used (M3 Cost Router).
+
+### Error Contract (OpenAI-Compatible JSON)
+```json
+{
+  "error": {
+    "message": "Privacy inspection unavailable; request rejected (fail-closed).",
+    "type": "ironveil_error",
+    "code": "privacy_engine_unavailable"
+  }
+}
+```
+
+| HTTP Status | `error.code` | Trigger |
+| :--- | :--- | :--- |
+| `400` | `secret_blocked` | Secret detected and tenant has `strict_block_secrets = true` |
+| `400` | `prompt_injection_blocked` | Prompt injection classifier exceeds threshold (M3) |
+| `401` | `invalid_api_key` | Missing, unknown, or inactive Virtual Key |
+| `429` | `token_budget_exceeded` | Tenant exceeded monthly token budget (M3) |
+| `502` | `upstream_error` | Upstream Provider unreachable or returned 5xx |
+| `503` | `privacy_engine_unavailable` | Detector timeout, model crash, or Vault failure (**Fail-Closed**) |
+
+---
+
+## 3. PostgreSQL Schema (Non-PII & Append-Only Audit)
+
+Follows Postgres best practices: `uuid` keys, `timestamptz`, `text` over `varchar(n)`, `bigint` for counters/budgets, targeted composite indexes, and append-only enforcement on `audit_logs`.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- 1. Tenants (Virtual Keys & Policy Configuration)
+CREATE TABLE tenants (
+    id                   uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    name                 text NOT NULL,
+    api_key_hash         text NOT NULL UNIQUE,
+    api_key_prefix       text NOT NULL, -- e.g. 'iv_live_8f3a' for support lookup
+    is_active            boolean NOT NULL DEFAULT true,
+    strict_block_secrets boolean NOT NULL DEFAULT false,
+    monthly_token_budget bigint CHECK (monthly_token_budget IS NULL OR monthly_token_budget > 0),
+    created_at           timestamptz NOT NULL DEFAULT now(),
+    updated_at           timestamptz NOT NULL DEFAULT now()
+);
+
+-- 2. Immutable Non-PII Audit Logs
+CREATE TABLE audit_logs (
+    id                 bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    request_id         uuid NOT NULL UNIQUE,
+    tenant_id          uuid NOT NULL REFERENCES tenants(id),
+    requested_model    text NOT NULL,
+    routed_model       text NOT NULL,
+    is_streaming       boolean NOT NULL,
+    outcome            text NOT NULL CHECK (outcome IN (
+                           'allowed',
+                           'masked',
+                           'blocked_secret',
+                           'blocked_injection',
+                           'rate_limited',
+                           'fail_closed',
+                           'upstream_error'
+                       )),
+    entity_counts      jsonb NOT NULL DEFAULT '{}'::jsonb, -- e.g. {"NIK": 1, "PERSON": 2}
+    secrets_redacted   integer NOT NULL DEFAULT 0 CHECK (secrets_redacted >= 0),
+    prompt_tokens      integer CHECK (prompt_tokens IS NULL OR prompt_tokens >= 0),
+    completion_tokens  integer CHECK (completion_tokens IS NULL OR completion_tokens >= 0),
+    estimated_cost_usd numeric(12, 8) CHECK (estimated_cost_usd IS NULL OR estimated_cost_usd >= 0),
+    proxy_overhead_ms  integer NOT NULL CHECK (proxy_overhead_ms >= 0),
+    total_latency_ms   integer NOT NULL CHECK (total_latency_ms >= 0),
+    created_at         timestamptz NOT NULL DEFAULT now()
+);
+
+-- Indexes aligned with query patterns (tenant timeline & security incident lookup)
+CREATE INDEX idx_audit_logs_tenant_created_at
+    ON audit_logs (tenant_id, created_at DESC);
+
+CREATE INDEX idx_audit_logs_outcome_created_at
+    ON audit_logs (outcome, created_at DESC)
+    WHERE outcome <> 'allowed';
+
+-- Append-only enforcement (prevents accidental UPDATE/DELETE of audit history)
+CREATE OR REPLACE FUNCTION prevent_audit_log_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'audit_logs is append-only; UPDATE and DELETE are forbidden';
+END;
+$$;
+
+CREATE TRIGGER trg_audit_logs_immutable
+    BEFORE UPDATE OR DELETE ON audit_logs
+    FOR EACH ROW EXECUTE FUNCTION prevent_audit_log_mutation();
+```
+
+---
+
+## 4. Redis Key Schema & TTL Design
+
+| Key Pattern | Type | TTL | Purpose | Milestone |
+| :--- | :--- | :--- | :--- | :--- |
+| `iv:vault:{request_id}` | Hash (`placeholder -> raw_value`) | `120s` (configurable `VAULT_TTL_SECONDS`) | Ephemeral mapping for a single request. Explicitly deleted in `finally` when response/stream finishes; TTL is a safety net against crashes. | M1 |
+| `iv:budget:{tenant_id}:{YYYY-MM}` | String (Integer) | 35 days | Monthly token usage counter (`INCRBY`) for per-tenant rate limiting. | M3 |
+
+### Placeholder Format
+- Personal Data: `<IV_{ENTITY_TYPE}_{INDEX}>` (e.g., `<IV_NIK_1>`, `<IV_PERSON_1>`, `<IV_PHONE_1>`).
+  - Distinct `<IV_...>` prefix minimizes collision with normal HTML/XML tags and gives the SSE sliding-window buffer a crisp trigger prefix.
+  - Consistent within a single request: identical values map to the same Placeholder across all `messages[]`.
+- Secret: `<REDACTED_SECRET_{INDEX}>` (one-way, never written to Redis).
+
+---
+
+## 5. Deep Module Layout (`src/ironveil/`)
+
+Designed around deep modules: small interfaces at clean seams, complex logic hidden inside, testable through the interface.
+
+```text
+ironveil/
+├── GLOSSARY.md
+├── docker-compose.yml
+├── pyproject.toml
+├── docs/
+│   ├── ARCHITECTURE.md
+│   └── adr/
+├── migrations/
+│   └── 0001_initial_schema.sql
+├── src/ironveil/
+│   ├── app.py                 # Thin FastAPI composition root & HTTP handlers
+│   ├── config.py              # Typed Pydantic settings from environment
+│   ├── auth/                  # Module: TenantAuthenticator (Virtual Key -> Tenant)
+│   ├── privacy/               # Module: PrivacyEngine (Layer 1 + Layer 2 + Overlap Resolver)
+│   │   ├── engine.py          # Public interface: mask_messages()
+│   │   ├── deterministic.py   # NIK Kemendagri, NPWP, HP, Luhn, Presidio context
+│   │   ├── secrets.py         # Shannon entropy + credential regex patterns
+│   │   └── ner_onnx.py        # M2: GLiNER / IndoBERT ONNX adapter
+│   ├── vault/                 # Module: EphemeralVault (RedisVault + InMemoryVault)
+│   ├── streaming/             # Module: StreamRehydrator (pure zero-I/O sliding window)
+│   ├── upstream/              # Module: UpstreamClient (OpenAICompatibleUpstream + Fake)
+│   ├── audit/                 # Module: AuditLogger (PostgresAuditLogger + InMemory)
+│   ├── guardrails/            # M3: Prompt Injection ONNX + Canary/Output scanner
+│   ├── router/                # M3: Cost Router (weak vs strong model selector)
+│   └── ratelimit/             # M3: Redis token-budget rate limiter
+├── scripts/
+│   └── demo_cs_bank.py        # OpenAI SDK drop-in demo (Indonesian CS Bank scenario)
+└── tests/
+    ├── unit/                  # Deterministic recognizers, secrets, StreamRehydrator
+    └── integration/           # Full FastAPI proxy with FakeUpstream + Fail-Closed tests
+```
+
+### Key Module Seams
+1. **`PrivacyEngine.mask_messages(messages, strict_block_secrets) -> MaskResult`**
+   - Hides text normalization, parallel detector execution (Layer 1 + Layer 2), timeout enforcement (`asyncio.wait_for`), span overlap resolution (higher-priority/deterministic spans win over weaker overlaps), and placeholder assignment.
+   - Raises `SecretBlockedError` (`400`) or `PrivacyEngineUnavailableError` (`503`).
+2. **`StreamRehydrator.feed(delta: str) -> str` & `flush() -> str`**
+   - Pure state machine with zero I/O.
+   - Buffers up to `MAX_PLACEHOLDER_LEN` (e.g., 32 chars) whenever a partial `<IV_` prefix appears at the end of a chunk, releasing text immediately when no prefix match is possible.
+   - Handles case-insensitive fallback (`<iv_nik_1>` → original value) in case an LLM alters placeholder casing.
+3. **`EphemeralVault`**
+   - Two adapters: `RedisVault` (production/Docker) and `InMemoryVault` (fast unit/integration tests).
+4. **`UpstreamClient`**
+   - Two adapters: `OpenAICompatibleUpstream` (`httpx.AsyncClient` with streaming support) and `FakeUpstream` (deterministic SSE chunk-splitting tests).
+
+---
+
+## 6. Milestone Roadmap & Verification Criteria
+
+| Milestone | Scope | Verification (`verify:`) |
+| :--- | :--- | :--- |
+| **M1 (W1–2)** | Repo scaffold, Docker Compose (Redis + Postgres), Virtual Key auth, OpenAI proxy (stream & non-stream), Layer 1 (NIK/NPWP/HP/Luhn + Presidio context + Secret Scanner), Redis Ephemeral Vault, SSE `StreamRehydrator`, Postgres non-PII `audit_logs`, Fail-Closed `503`. | `pytest` proves: (a) NIK/NPWP/Luhn & hard-negative order IDs pass, (b) split SSE chunks (`"<IV_N"` + `"IK_1>"`) rehydrate cleanly, (c) detector timeout returns `503`, (d) Redis key deleted post-stream, (e) 0 raw PII in Postgres, (f) `demo_cs_bank.py` runs end-to-end via OpenAI SDK. |
+| **M2 (W3)** | Layer 2 `GLiNER` ONNX parallel adapter + thin `/inspector` UI + V1 baseline metrics (Recall, Precision, FPR, p50/p95 latency). | `pytest` + benchmark script reports V1 Recall/FPR on synthetic Indonesian dataset & proxy overhead latency. |
+| **M3 (W4)** | Prompt Injection ONNX (`DeBERTa`, `400`), Output/Canary check, per-tenant token-budget rate limiter (`429`), Cost Router. | ASR eval on 100+ injection payloads; `429` budget enforcement test; Cost Router cost-vs-quality eval. |
+| **M4 (W5–6)** | Fine-tune IndoBERT/GLiNER on IndoNLU + synthetic Indonesian business dataset (Colab T4) → ONNX INT8 → `BENCHMARKS.md` (V1 vs V2). | Side-by-side V1 vs V2 F1/Recall/Latency table reproduced by eval script. |
