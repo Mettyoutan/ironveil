@@ -12,7 +12,11 @@ from fastapi.testclient import TestClient
 from ironveil.app import create_app
 from ironveil.auth import InMemoryTenantRepository, Tenant, VirtualKey, generate_virtual_key
 from ironveil.config import Settings
+from ironveil.privacy import DefaultPrivacyEngine, PrivacyEngine
 from ironveil.upstream import FakeUpstream, UpstreamError, UpstreamResponse
+from ironveil.vault import EphemeralVault, InMemoryVault, VaultError
+
+_SHARED_PRIVACY_ENGINE = DefaultPrivacyEngine()
 
 
 def _make_settings() -> Settings:
@@ -40,7 +44,9 @@ def _build_proxy_app(
     *,
     is_active: bool = True,
     upstream: FakeUpstream | None = None,
-) -> tuple[FastAPI, VirtualKey, FakeUpstream]:
+    vault: EphemeralVault | None = None,
+    privacy_engine: PrivacyEngine | None = None,
+) -> tuple[FastAPI, VirtualKey, FakeUpstream, InMemoryVault | EphemeralVault]:
     vkey = generate_virtual_key()
     tenant = Tenant(
         id=uuid.uuid4(),
@@ -52,13 +58,16 @@ def _build_proxy_app(
     fake_upstream = upstream or FakeUpstream(
         response=UpstreamResponse(status_code=200, payload=_sample_completion())
     )
+    active_vault: EphemeralVault = vault if vault is not None else InMemoryVault()
     app = create_app(
         settings=_make_settings(),
         readiness_checks={},
         tenant_repository=InMemoryTenantRepository([tenant]),
         upstream_client=fake_upstream,
+        ephemeral_vault=active_vault,
+        privacy_engine=privacy_engine or _SHARED_PRIVACY_ENGINE,
     )
-    return app, vkey, fake_upstream
+    return app, vkey, fake_upstream, active_vault
 
 
 def _assert_base_observability_headers(headers: Mapping[str, str]) -> None:
@@ -80,7 +89,7 @@ def _assert_observability_headers(headers: Mapping[str, str]) -> None:
 
 def test_chat_completions_succeeds_with_valid_virtual_key() -> None:
     upstream_payload = _sample_completion()
-    app, vkey, upstream = _build_proxy_app(
+    app, vkey, upstream, _ = _build_proxy_app(
         upstream=FakeUpstream(response=UpstreamResponse(status_code=200, payload=upstream_payload))
     )
 
@@ -115,7 +124,7 @@ def test_chat_completions_succeeds_with_valid_virtual_key() -> None:
 def test_chat_completions_rejects_missing_malformed_or_unknown_virtual_key(
     headers: dict[str, str],
 ) -> None:
-    app, _, upstream = _build_proxy_app()
+    app, _, upstream, _ = _build_proxy_app()
 
     with TestClient(app) as client:
         response = client.post(
@@ -134,7 +143,7 @@ def test_chat_completions_rejects_missing_malformed_or_unknown_virtual_key(
 
 
 def test_chat_completions_rejects_inactive_tenant_virtual_key() -> None:
-    app, vkey, upstream = _build_proxy_app(is_active=False)
+    app, vkey, upstream, _ = _build_proxy_app(is_active=False)
 
     with TestClient(app) as client:
         response = client.post(
@@ -150,7 +159,7 @@ def test_chat_completions_rejects_inactive_tenant_virtual_key() -> None:
 
 
 def test_chat_completions_returns_502_on_upstream_error() -> None:
-    app, vkey, _ = _build_proxy_app(
+    app, vkey, _, _ = _build_proxy_app(
         upstream=FakeUpstream(error=UpstreamError("upstream returned HTTP 503"))
     )
 
@@ -169,7 +178,7 @@ def test_chat_completions_returns_502_on_upstream_error() -> None:
 
 
 def test_chat_completions_returns_400_on_malformed_json_body() -> None:
-    app, vkey, upstream = _build_proxy_app()
+    app, vkey, upstream, _ = _build_proxy_app()
 
     with TestClient(app) as client:
         response = client.post(
@@ -188,7 +197,7 @@ def test_chat_completions_returns_400_on_malformed_json_body() -> None:
 
 
 def test_chat_completions_rejects_streaming_until_stream_ticket() -> None:
-    app, vkey, upstream = _build_proxy_app()
+    app, vkey, upstream, _ = _build_proxy_app()
 
     with TestClient(app) as client:
         response = client.post(
@@ -270,7 +279,7 @@ def test_non_iv_bearer_token_rejected_before_hitting_repository() -> None:
 
 
 def test_observability_headers_attached_to_health_and_404_responses() -> None:
-    app, _, _ = _build_proxy_app()
+    app, _, _, _ = _build_proxy_app()
 
     with TestClient(app) as client:
         health_response = client.get("/health")
@@ -280,3 +289,143 @@ def test_observability_headers_attached_to_health_and_404_responses() -> None:
     _assert_base_observability_headers(health_response.headers)
     assert not_found_response.status_code == 404
     _assert_base_observability_headers(not_found_response.headers)
+
+
+def test_chat_completions_masks_all_roles_rehydrates_and_cleans_vault() -> None:
+    upstream_reply = {
+        "id": "chatcmpl-masked-001",
+        "object": "chat.completion",
+        "created": 1735128000,
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "Verifikasi NIK <IV_NIK_1> dan HP <iv_phone_1> berhasil.",
+                },
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    vault = InMemoryVault()
+    app, vkey, upstream, _ = _build_proxy_app(
+        upstream=FakeUpstream(response=UpstreamResponse(status_code=200, payload=upstream_reply)),
+        vault=vault,
+    )
+
+    raw_nik = "3273011508950001"
+    raw_phone = "081234567890"
+    request_body = {
+        "model": "gpt-4o-mini",
+        "messages": [
+            {"role": "system", "content": f"Bantu nasabah NIK {raw_nik}."},
+            {"role": "user", "content": f"NIK saya {raw_nik}, hubungi {raw_phone}."},
+            {"role": "assistant", "content": f"Baik, NIK {raw_nik} sedang diperiksa."},
+        ],
+    }
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json=request_body,
+        )
+
+    assert response.status_code == 200
+    assert len(upstream.received_payloads) == 1
+    sent_payload_text = str(upstream.received_payloads[0])
+    assert raw_nik not in sent_payload_text
+    assert raw_phone not in sent_payload_text
+    assert upstream.received_payloads[0]["messages"] == [
+        {"role": "system", "content": "Bantu nasabah NIK <IV_NIK_1>."},
+        {"role": "user", "content": "NIK saya <IV_NIK_1>, hubungi <IV_PHONE_1>."},
+        {"role": "assistant", "content": "Baik, NIK <IV_NIK_1> sedang diperiksa."},
+    ]
+
+    body = response.json()
+    assert (
+        body["choices"][0]["message"]["content"]
+        == f"Verifikasi NIK {raw_nik} dan HP {raw_phone} berhasil."
+    )
+    _assert_base_observability_headers(response.headers)
+    assert response.headers["X-IronVeil-Entities-Masked"] == "4"
+    assert response.headers["X-IronVeil-Secrets-Redacted"] == "0"
+    assert vault.active_keys == []
+
+
+def test_chat_completions_cleans_vault_in_finally_when_upstream_fails() -> None:
+    vault = InMemoryVault()
+    app, vkey, _, _ = _build_proxy_app(
+        upstream=FakeUpstream(error=UpstreamError("upstream timeout")),
+        vault=vault,
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "NIK saya 3273011508950001."}],
+            },
+        )
+
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "upstream_error"
+    assert response.headers["X-IronVeil-Entities-Masked"] == "1"
+    assert vault.active_keys == []
+
+
+def test_chat_completions_preserves_hard_negatives_without_masking() -> None:
+    app, vkey, upstream, vault = _build_proxy_app()
+    content = "Order ID: 8801234567890123 dan Virtual Account: 3273011508950001."
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": content}],
+            },
+        )
+
+    assert response.status_code == 200
+    assert upstream.received_payloads[0]["messages"][0]["content"] == content
+    assert response.headers["X-IronVeil-Entities-Masked"] == "0"
+    assert isinstance(vault, InMemoryVault)
+    assert vault.active_keys == []
+
+
+def test_chat_completions_fails_closed_when_ephemeral_vault_write_fails() -> None:
+    class FailingVault:
+        async def put(
+            self,
+            request_id: str,
+            mapping: dict[str, str],
+            ttl_seconds: int | None = None,
+        ) -> None:
+            raise VaultError("redis unavailable")
+
+        async def get(self, request_id: str) -> dict[str, str]:
+            return {}
+
+        async def delete(self, request_id: str) -> None:
+            return None
+
+    app, vkey, upstream, _ = _build_proxy_app(vault=FailingVault())
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "NIK saya 3273011508950001."}],
+            },
+        )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "privacy_engine_unavailable"
+    assert upstream.received_payloads == []

@@ -18,7 +18,15 @@ from fastapi.responses import JSONResponse
 from ironveil import __version__
 from ironveil.auth import PostgresTenantRepository, TenantAuthenticator, TenantRepository
 from ironveil.config import Settings, get_settings
+from ironveil.privacy import (
+    DefaultPrivacyEngine,
+    MaskResult,
+    PrivacyEngine,
+    PrivacyEngineUnavailableError,
+    rehydrate_chat_completion,
+)
 from ironveil.upstream import OpenAICompatibleUpstream, UpstreamClient, UpstreamError
+from ironveil.vault import EphemeralVault, RedisVault, VaultError
 
 logger = logging.getLogger("ironveil")
 
@@ -67,6 +75,8 @@ def create_app(
     readiness_checks: dict[str, ReadinessCheck] | None = None,
     tenant_repository: TenantRepository | None = None,
     upstream_client: UpstreamClient | None = None,
+    ephemeral_vault: EphemeralVault | None = None,
+    privacy_engine: PrivacyEngine | None = None,
 ) -> FastAPI:
     """Create and configure the IronVeil FastAPI application.
 
@@ -81,6 +91,10 @@ def create_app(
         Optional TenantRepository adapter (defaults to PostgreSQL in lifespan).
     upstream_client:
         Optional UpstreamClient adapter (defaults to OpenAICompatibleUpstream in lifespan).
+    ephemeral_vault:
+        Optional EphemeralVault adapter (defaults to RedisVault in lifespan).
+    privacy_engine:
+        Optional PrivacyEngine adapter (defaults to DefaultPrivacyEngine in lifespan).
     """
     cfg = settings or get_settings()
     _configure_logging(cfg.log_level)
@@ -131,6 +145,14 @@ def create_app(
         )
         instance.state.tenant_repository = repo
         instance.state.authenticator = TenantAuthenticator(repo)
+        instance.state.ephemeral_vault = (
+            ephemeral_vault
+            if ephemeral_vault is not None
+            else RedisVault(redis_client, default_ttl_seconds=cfg.vault_ttl_seconds)
+        )
+        instance.state.privacy_engine = (
+            privacy_engine if privacy_engine is not None else DefaultPrivacyEngine()
+        )
 
         if upstream_client is not None:
             instance.state.upstream_client = upstream_client
@@ -272,31 +294,118 @@ def create_app(
                 headers=privacy_headers,
             )
 
-        request.state.overhead_ms = max(
-            0, int((time.perf_counter() - request.state.started_at) * 1000)
-        )
-        upstream: UpstreamClient = app.state.upstream_client
-        try:
-            upstream_response = await upstream.chat_completions(payload)
-        except UpstreamError as exc:
-            logger.warning(
-                "upstream_request_failed request_id=%s tenant_id=%s error=%s",
-                request_id,
-                tenant.id,
-                exc,
-            )
+        raw_messages = payload.get("messages")
+        if raw_messages is not None and not isinstance(raw_messages, list):
             return _error_response(
-                status_code=502,
-                code="upstream_error",
-                message="Upstream Provider is unavailable or returned an error.",
+                status_code=400,
+                code="invalid_request_error",
+                message="Field 'messages' must be a JSON array.",
                 headers=privacy_headers,
             )
 
-        return JSONResponse(
-            status_code=upstream_response.status_code,
-            content=upstream_response.payload,
-            headers=privacy_headers,
+        engine: PrivacyEngine = app.state.privacy_engine
+        if isinstance(raw_messages, list):
+            try:
+                mask_result = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        engine.mask_messages,
+                        raw_messages,
+                        strict_block_secrets=tenant.strict_block_secrets,
+                    ),
+                    timeout=cfg.privacy_timeout_seconds,
+                )
+            except (TimeoutError, PrivacyEngineUnavailableError, Exception) as exc:
+                logger.warning(
+                    "privacy_engine_failed request_id=%s tenant_id=%s error=%s",
+                    request_id,
+                    tenant.id,
+                    type(exc).__name__,
+                )
+                return _error_response(
+                    status_code=503,
+                    code="privacy_engine_unavailable",
+                    message="Privacy inspection unavailable; request rejected (fail-closed).",
+                    headers=privacy_headers,
+                )
+            sanitized_payload: dict[str, Any] = {**payload, "messages": mask_result.messages}
+        else:
+            mask_result = MaskResult(messages=[])
+            sanitized_payload = payload
+
+        privacy_headers = _privacy_headers(
+            entities_masked=mask_result.total_entities_masked,
+            secrets_redacted=mask_result.secrets_redacted,
         )
+
+        vault: EphemeralVault = app.state.ephemeral_vault
+        upstream: UpstreamClient = app.state.upstream_client
+        vault_stored = False
+        try:
+            if mask_result.mapping:
+                await vault.put(
+                    request_id,
+                    mask_result.mapping,
+                    ttl_seconds=cfg.vault_ttl_seconds,
+                )
+                vault_stored = True
+
+            request.state.overhead_ms = max(
+                0, int((time.perf_counter() - request.state.started_at) * 1000)
+            )
+            try:
+                upstream_response = await upstream.chat_completions(sanitized_payload)
+            except UpstreamError as exc:
+                logger.warning(
+                    "upstream_request_failed request_id=%s tenant_id=%s error=%s",
+                    request_id,
+                    tenant.id,
+                    exc,
+                )
+                return _error_response(
+                    status_code=502,
+                    code="upstream_error",
+                    message="Upstream Provider is unavailable or returned an error.",
+                    headers=privacy_headers,
+                )
+
+            if vault_stored:
+                stored_mapping = await vault.get(request_id)
+                response_payload = rehydrate_chat_completion(
+                    upstream_response.payload,
+                    stored_mapping,
+                )
+            else:
+                response_payload = upstream_response.payload
+
+            return JSONResponse(
+                status_code=upstream_response.status_code,
+                content=response_payload,
+                headers=privacy_headers,
+            )
+        except VaultError as exc:
+            logger.warning(
+                "ephemeral_vault_failed request_id=%s tenant_id=%s error=%s",
+                request_id,
+                tenant.id,
+                type(exc).__name__,
+            )
+            return _error_response(
+                status_code=503,
+                code="privacy_engine_unavailable",
+                message="Privacy inspection unavailable; request rejected (fail-closed).",
+                headers=privacy_headers,
+            )
+        finally:
+            if vault_stored:
+                try:
+                    await vault.delete(request_id)
+                except Exception as exc:
+                    logger.warning(
+                        "ephemeral_vault_cleanup_failed request_id=%s tenant_id=%s error=%s",
+                        request_id,
+                        tenant.id,
+                        type(exc).__name__,
+                    )
 
     return app
 
