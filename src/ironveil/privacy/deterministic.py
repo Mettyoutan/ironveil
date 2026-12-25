@@ -63,6 +63,7 @@ _POSITIVE_CONTEXT_RE: dict[str, re.Pattern[str]] = {
 }
 
 _ENTITY_PRIORITY: dict[str, int] = {
+    "SECRET": 10,
     "NIK": 4,
     "NPWP": 3,
     "PAYMENT_CARD": 2,
@@ -375,10 +376,11 @@ def _is_suppressed_by_negative_context(text: str, start: int, entity_type: str) 
 
 
 def resolve_overlaps(spans: list[DetectedSpan]) -> list[DetectedSpan]:
-    """Resolve overlapping spans deterministically (higher score, longer, priority)."""
+    """Resolve overlapping spans deterministically (Secret > higher score > longer > priority)."""
     ordered = sorted(
         spans,
         key=lambda s: (
+            0 if s.entity_type == "SECRET" else 1,
             -s.score,
             -(s.end - s.start),
             -_ENTITY_PRIORITY.get(s.entity_type, 0),

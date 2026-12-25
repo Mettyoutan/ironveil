@@ -13,9 +13,11 @@ from ironveil.privacy.engine import (
     MaskResult,
     PrivacyEngine,
     PrivacyEngineUnavailableError,
+    SecretBlockedError,
     rehydrate_chat_completion,
     rehydrate_text,
 )
+from ironveil.privacy.secrets import SecretDetector, shannon_entropy
 
 __all__ = [
     "DefaultPrivacyEngine",
@@ -25,9 +27,12 @@ __all__ = [
     "MaskResult",
     "PrivacyEngine",
     "PrivacyEngineUnavailableError",
+    "SecretBlockedError",
+    "SecretDetector",
     "is_valid_kemendagri_nik",
     "is_valid_luhn",
     "rehydrate_chat_completion",
     "rehydrate_text",
     "resolve_overlaps",
+    "shannon_entropy",
 ]

@@ -43,6 +43,7 @@ def _sample_completion() -> dict[str, object]:
 def _build_proxy_app(
     *,
     is_active: bool = True,
+    strict_block_secrets: bool = False,
     upstream: FakeUpstream | None = None,
     vault: EphemeralVault | None = None,
     privacy_engine: PrivacyEngine | None = None,
@@ -54,6 +55,7 @@ def _build_proxy_app(
         api_key_hash=vkey.key_hash,
         api_key_prefix=vkey.key_prefix,
         is_active=is_active,
+        strict_block_secrets=strict_block_secrets,
     )
     fake_upstream = upstream or FakeUpstream(
         response=UpstreamResponse(status_code=200, payload=_sample_completion())
@@ -464,3 +466,110 @@ def test_chat_completions_cleans_vault_in_finally_when_vault_get_fails() -> None
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "privacy_engine_unavailable"
     assert len(deleted_request_ids) == 1
+
+
+def test_chat_completions_redacts_secrets_one_way_without_vault_or_rehydration() -> None:
+    recorded_mappings: list[dict[str, str]] = []
+
+    class SpyVault(InMemoryVault):
+        async def put(
+            self,
+            request_id: str,
+            mapping: dict[str, str],
+            ttl_seconds: int | None = None,
+        ) -> None:
+            recorded_mappings.append(dict(mapping))
+            await super().put(request_id, mapping, ttl_seconds=ttl_seconds)
+
+    upstream_reply = {
+        "id": "chatcmpl-secret-redact-001",
+        "object": "chat.completion",
+        "created": 1735128000,
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": (
+                        "NIK <IV_NIK_1> terverifikasi; "
+                        "kredensial <REDACTED_SECRET_1> tidak dipulihkan."
+                    ),
+                },
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    vault = SpyVault()
+    app, vkey, upstream, _ = _build_proxy_app(
+        upstream=FakeUpstream(response=UpstreamResponse(status_code=200, payload=upstream_reply)),
+        vault=vault,
+    )
+
+    raw_nik = "3273011508950001"
+    raw_secret = "sk-proj-TestFakeKey9a8b7c6d5e4f3g2h1i0j9k8l"
+    request_body = {
+        "model": "gpt-4o-mini",
+        "messages": [
+            {"role": "system", "content": f"Jangan pakai {raw_secret}."},
+            {"role": "user", "content": f"NIK {raw_nik} error dengan {raw_secret}."},
+        ],
+    }
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json=request_body,
+        )
+
+    assert response.status_code == 200
+    sent_text = str(upstream.received_payloads[0])
+    assert raw_secret not in sent_text
+    assert raw_nik not in sent_text
+    assert upstream.received_payloads[0]["messages"] == [
+        {"role": "system", "content": "Jangan pakai <REDACTED_SECRET_1>."},
+        {"role": "user", "content": "NIK <IV_NIK_1> error dengan <REDACTED_SECRET_1>."},
+    ]
+
+    assert (
+        response.json()["choices"][0]["message"]["content"]
+        == f"NIK {raw_nik} terverifikasi; kredensial <REDACTED_SECRET_1> tidak dipulihkan."
+    )
+    assert recorded_mappings == [{"<IV_NIK_1>": raw_nik}]
+    assert vault.active_keys == []
+    _assert_base_observability_headers(response.headers)
+    assert response.headers["X-IronVeil-Entities-Masked"] == "1"
+    assert response.headers["X-IronVeil-Secrets-Redacted"] == "2"
+
+
+def test_chat_completions_blocks_secret_with_400_when_strict_block_secrets_enabled() -> None:
+    vault = InMemoryVault()
+    app, vkey, upstream, _ = _build_proxy_app(
+        strict_block_secrets=True,
+        vault=vault,
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "gpt-4o-mini",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "DB URL postgres://admin:S3cr3tPass99@db.internal:5432/app",
+                    }
+                ],
+            },
+        )
+
+    assert response.status_code == 400
+    body = response.json()
+    assert body["error"]["code"] == "secret_blocked"
+    assert body["error"]["type"] == "ironveil_error"
+    assert body["error"]["param"] is None
+    assert upstream.received_payloads == []
+    assert vault.active_keys == []
+    _assert_observability_headers(response.headers)

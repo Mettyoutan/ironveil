@@ -23,6 +23,7 @@ from ironveil.privacy import (
     MaskResult,
     PrivacyEngine,
     PrivacyEngineUnavailableError,
+    SecretBlockedError,
     rehydrate_chat_completion,
 )
 from ironveil.upstream import OpenAICompatibleUpstream, UpstreamClient, UpstreamError
@@ -313,6 +314,21 @@ def create_app(
                         strict_block_secrets=tenant.strict_block_secrets,
                     ),
                     timeout=cfg.privacy_timeout_seconds,
+                )
+            except SecretBlockedError:
+                logger.info(
+                    "secret_blocked request_id=%s tenant_id=%s",
+                    request_id,
+                    tenant.id,
+                )
+                return _error_response(
+                    status_code=400,
+                    code="secret_blocked",
+                    message=(
+                        "Request blocked because a Secret was detected "
+                        "and strict_block_secrets is enabled."
+                    ),
+                    headers=privacy_headers,
                 )
             except (TimeoutError, PrivacyEngineUnavailableError, Exception) as exc:
                 logger.warning(

@@ -8,13 +8,18 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from ironveil.privacy.deterministic import DeterministicIndonesianDetector
+from ironveil.privacy.deterministic import DeterministicIndonesianDetector, resolve_overlaps
+from ironveil.privacy.secrets import SecretDetector
 
 _PLACEHOLDER_PATTERN = re.compile(r"<IV_[A-Z0-9_]+_\d+>", re.IGNORECASE)
 
 
 class PrivacyEngineUnavailableError(Exception):
     """Raised when privacy inspection fails or times out (Fail-Closed 503)."""
+
+
+class SecretBlockedError(Exception):
+    """Raised when a Secret is detected and strict_block_secrets is enabled (HTTP 400)."""
 
 
 @dataclass(frozen=True)
@@ -56,10 +61,15 @@ def _transform_message_content(
 
 
 class DefaultPrivacyEngine:
-    """Layer 1 deterministic PrivacyEngine assigning consistent per-Request Placeholders."""
+    """Layer 1 deterministic PrivacyEngine for Personal Data Masking and Secret Redaction."""
 
-    def __init__(self, detector: DeterministicIndonesianDetector | None = None) -> None:
+    def __init__(
+        self,
+        detector: DeterministicIndonesianDetector | None = None,
+        secret_detector: SecretDetector | None = None,
+    ) -> None:
         self._detector = detector or DeterministicIndonesianDetector()
+        self._secret_detector = secret_detector or SecretDetector()
 
     def mask_messages(
         self,
@@ -67,36 +77,54 @@ class DefaultPrivacyEngine:
         *,
         strict_block_secrets: bool = False,
     ) -> MaskResult:
-        del strict_block_secrets
         masked_messages = copy.deepcopy(messages)
         value_to_placeholder: dict[tuple[str, str], str] = {}
         placeholder_to_value: dict[str, str] = {}
+        secret_to_marker: dict[str, str] = {}
         type_indices: dict[str, int] = {}
         entity_counts: dict[str, int] = {}
         total_masked = 0
+        secrets_redacted = 0
 
         def mask_text(text: str) -> str:
-            nonlocal total_masked
-            spans = self._detector.detect(text)
-            if not spans:
+            nonlocal total_masked, secrets_redacted
+            personal_data_spans = self._detector.detect(text)
+            secret_spans = self._secret_detector.detect(text)
+            if not personal_data_spans and not secret_spans:
                 return text
+
+            spans = resolve_overlaps([*personal_data_spans, *secret_spans])
 
             parts: list[str] = []
             cursor = 0
             for span in spans:
                 parts.append(text[cursor : span.start])
-                key = (span.entity_type, span.text)
-                placeholder = value_to_placeholder.get(key)
-                if placeholder is None:
-                    next_index = type_indices.get(span.entity_type, 0) + 1
-                    type_indices[span.entity_type] = next_index
-                    placeholder = f"<IV_{span.entity_type}_{next_index}>"
-                    value_to_placeholder[key] = placeholder
-                    placeholder_to_value[placeholder] = span.text
+                if span.entity_type == "SECRET":
+                    if strict_block_secrets:
+                        raise SecretBlockedError(
+                            "Request blocked because a Secret was detected "
+                            "and strict_block_secrets is enabled."
+                        )
+                    marker = secret_to_marker.get(span.text)
+                    if marker is None:
+                        next_secret_idx = len(secret_to_marker) + 1
+                        marker = f"<REDACTED_SECRET_{next_secret_idx}>"
+                        secret_to_marker[span.text] = marker
+                    secrets_redacted += 1
+                    parts.append(marker)
+                else:
+                    key = (span.entity_type, span.text)
+                    placeholder = value_to_placeholder.get(key)
+                    if placeholder is None:
+                        next_index = type_indices.get(span.entity_type, 0) + 1
+                        type_indices[span.entity_type] = next_index
+                        placeholder = f"<IV_{span.entity_type}_{next_index}>"
+                        value_to_placeholder[key] = placeholder
+                        placeholder_to_value[placeholder] = span.text
 
-                entity_counts[span.entity_type] = entity_counts.get(span.entity_type, 0) + 1
-                total_masked += 1
-                parts.append(placeholder)
+                    entity_counts[span.entity_type] = entity_counts.get(span.entity_type, 0) + 1
+                    total_masked += 1
+                    parts.append(placeholder)
                 cursor = span.end
 
             parts.append(text[cursor:])
@@ -111,7 +139,7 @@ class DefaultPrivacyEngine:
             mapping=placeholder_to_value,
             entity_counts=entity_counts,
             total_entities_masked=total_masked,
-            secrets_redacted=0,
+            secrets_redacted=secrets_redacted,
         )
 
 

@@ -6,7 +6,12 @@ import copy
 
 import pytest
 
-from ironveil.privacy import DefaultPrivacyEngine, rehydrate_chat_completion, rehydrate_text
+from ironveil.privacy import (
+    DefaultPrivacyEngine,
+    SecretBlockedError,
+    rehydrate_chat_completion,
+    rehydrate_text,
+)
 
 
 @pytest.fixture(scope="module")
@@ -228,3 +233,81 @@ def test_rehydrate_text_and_chat_completion_restores_placeholders_case_insensiti
         restored["choices"][0]["message"]["content"]
         == "Data untuk NIK 3273011508950001 dikirim ke 081234567890."
     )
+
+
+def test_redacts_secrets_one_way_across_all_roles_without_vault_mapping(
+    engine: DefaultPrivacyEngine,
+) -> None:
+    secret_a = "sk-proj-TestFakeKey9a8b7c6d5e4f3g2h1i0j9k8l"
+    secret_b = "postgres://admin:S3cr3tPass99@db.internal:5432/ironveil"
+    messages = [
+        {"role": "system", "content": f"Jangan bocorkan key {secret_a}."},
+        {"role": "user", "content": f"NIK 3273011508950001 gagal akses {secret_b}."},
+        {"role": "assistant", "content": f"Saya tidak akan memakai {secret_a}."},
+    ]
+
+    result = engine.mask_messages(messages)
+
+    assert result.messages == [
+        {"role": "system", "content": "Jangan bocorkan key <REDACTED_SECRET_1>."},
+        {"role": "user", "content": "NIK <IV_NIK_1> gagal akses <REDACTED_SECRET_2>."},
+        {"role": "assistant", "content": "Saya tidak akan memakai <REDACTED_SECRET_1>."},
+    ]
+    assert result.mapping == {"<IV_NIK_1>": "3273011508950001"}
+    assert secret_a not in str(result.mapping)
+    assert secret_b not in str(result.mapping)
+    assert result.entity_counts == {"NIK": 1}
+    assert result.total_entities_masked == 1
+    assert result.secrets_redacted == 3
+
+    rehydrated = rehydrate_text(
+        "NIK <IV_NIK_1> tetap aman, tapi <REDACTED_SECRET_1> tidak dipulihkan.",
+        result.mapping,
+    )
+    assert rehydrated == (
+        "NIK 3273011508950001 tetap aman, tapi <REDACTED_SECRET_1> tidak dipulihkan."
+    )
+
+
+def test_secret_overlap_with_embedded_personal_data_prefers_secret(
+    engine: DefaultPrivacyEngine,
+) -> None:
+    db_uri_with_nik = "postgres://admin:3273011508950001@db.internal:5432/app"
+    separate_nik = "3174015508950002"
+    messages = [
+        {
+            "role": "user",
+            "content": f"Koneksi {db_uri_with_nik} untuk NIK {separate_nik}.",
+        }
+    ]
+
+    result = engine.mask_messages(messages)
+
+    assert result.messages[0]["content"] == "Koneksi <REDACTED_SECRET_1> untuk NIK <IV_NIK_1>."
+    assert result.mapping == {"<IV_NIK_1>": separate_nik}
+    assert result.total_entities_masked == 1
+    assert result.secrets_redacted == 1
+
+
+def test_strict_block_secrets_raises_error_when_secret_detected(
+    engine: DefaultPrivacyEngine,
+) -> None:
+    messages = [
+        {"role": "system", "content": "Bantu cek log berikut."},
+        {"role": "user", "content": "Token: ghp_1234567890abcdefABCDEF1234567890ab"},
+    ]
+
+    with pytest.raises(SecretBlockedError):
+        engine.mask_messages(messages, strict_block_secrets=True)
+
+
+def test_strict_block_secrets_allows_personal_data_without_secrets(
+    engine: DefaultPrivacyEngine,
+) -> None:
+    messages = [{"role": "user", "content": "NIK nasabah 3273011508950001."}]
+
+    result = engine.mask_messages(messages, strict_block_secrets=True)
+
+    assert result.messages[0]["content"] == "NIK nasabah <IV_NIK_1>."
+    assert result.mapping == {"<IV_NIK_1>": "3273011508950001"}
+    assert result.secrets_redacted == 0
