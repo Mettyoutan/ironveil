@@ -6,7 +6,7 @@ Review-time standards for IronVeil. Mechanical style, lint, and type checks live
 
 - **HTTP & error contract:** Every route, observability header, and OpenAI-compatible error payload must match `docs/ARCHITECTURE.md` §2. When a new error code or header is intentionally introduced, update `docs/ARCHITECTURE.md` §2 in the same change.
 - **Core invariants & ADRs:** Preserve the 5 Core Invariants in `docs/ARCHITECTURE.md` §1 and all accepted decisions under `docs/adr/`.
-- **Terminology:** Use canonical domain nouns from `GLOSSARY.md` (`Tenant`, `Virtual Key`, `Request`, `Upstream Provider`, `Personal Data`, `Secret`, `Ephemeral Vault`, `Audit Record`) in code, logs, and docs, except where `docs/ARCHITECTURE.md` §2–§3 fixes wire/schema names (`invalid_api_key`, `api_key_hash`).
+- **Terminology:** Use canonical domain nouns from `GLOSSARY.md` (`Tenant`, `Virtual Key`, `Request`, `Upstream Provider`, `Personal Data`, `Secret`, `Ephemeral Vault`, `Audit Record`) in code, logs, and docs, except where `docs/ARCHITECTURE.md` §2–§3 fixes wire/schema names (`invalid_api_key`, `api_key_hash`) or when naming standard external protocols/formats (`Bearer token`, `JWT`, `PEM private key`).
 
 ## Module Boundaries
 

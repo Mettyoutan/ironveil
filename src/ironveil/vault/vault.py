@@ -119,9 +119,7 @@ class RedisVault:
         try:
             raw_mapping = await client.hgetall(key)
         except Exception as exc:
-            raise VaultError(
-                f"Failed to read Ephemeral Vault entry: {type(exc).__name__}"
-            ) from exc
+            raise VaultError(f"Failed to read Ephemeral Vault entry: {type(exc).__name__}") from exc
 
         result: dict[str, str] = {}
         for k, v in raw_mapping.items():

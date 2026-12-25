@@ -35,9 +35,7 @@ class InMemoryTenantRepository:
     """In-memory TenantRepository adapter for fast deterministic tests."""
 
     def __init__(self, tenants: Iterable[Tenant] = ()) -> None:
-        self._by_hash: dict[str, Tenant] = {
-            tenant.api_key_hash: tenant for tenant in tenants
-        }
+        self._by_hash: dict[str, Tenant] = {tenant.api_key_hash: tenant for tenant in tenants}
 
     async def get_by_key_hash(self, key_hash: str) -> Tenant | None:
         return self._by_hash.get(key_hash)

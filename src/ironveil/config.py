@@ -21,9 +21,7 @@ class Settings(BaseSettings):
     app_port: int = 8000
     log_level: str = "INFO"
 
-    database_url: SecretStr = SecretStr(
-        "postgresql://ironveil:ironveil@localhost:5432/ironveil"
-    )
+    database_url: SecretStr = SecretStr("postgresql://ironveil:ironveil@localhost:5432/ironveil")
     redis_url: str = "redis://localhost:6379/0"
     vault_ttl_seconds: int = 120
     readiness_timeout_seconds: float = 2.0

@@ -24,8 +24,7 @@ def test_masks_valid_male_and_female_kemendagri_nik(engine: DefaultPrivacyEngine
         {
             "role": "user",
             "content": (
-                "NIK nasabah pria 3273011508950001 dan "
-                "NIK nasabah wanita 3174015508950002."
+                "NIK nasabah pria 3273011508950001 dan NIK nasabah wanita 3174015508950002."
             ),
         }
     ]
@@ -85,9 +84,7 @@ def test_masks_formatted_and_context_boosted_npwp(engine: DefaultPrivacyEngine) 
     result = engine.mask_messages(messages)
 
     assert result.messages[0]["content"] == (
-        "NPWP formatted <IV_NPWP_1>, "
-        "NPWP wajib pajak <IV_NPWP_2>, "
-        "kode random 123456789012345."
+        "NPWP formatted <IV_NPWP_1>, NPWP wajib pajak <IV_NPWP_2>, kode random 123456789012345."
     )
     assert result.mapping == {
         "<IV_NPWP_1>": "09.254.294.3-407.000",
