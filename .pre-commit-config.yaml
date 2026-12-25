@@ -6,6 +6,11 @@ repos:
         entry: uv run ruff check .
         language: system
         pass_filenames: false
+      - id: ruff-format
+        name: ruff format --check
+        entry: uv run ruff format --check .
+        language: system
+        pass_filenames: false
       - id: mypy
         name: mypy
         entry: uv run mypy src tests
