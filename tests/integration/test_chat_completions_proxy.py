@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 
 import pytest
 from fastapi import FastAPI
@@ -60,21 +61,21 @@ def _build_proxy_app(
     return app, vkey, fake_upstream
 
 
-def _assert_base_observability_headers(headers: object) -> None:
-    request_id = headers.get("X-IronVeil-Request-Id")  # type: ignore[union-attr]
+def _assert_base_observability_headers(headers: Mapping[str, str]) -> None:
+    request_id = headers.get("X-IronVeil-Request-Id")
     assert request_id is not None
     parsed_uuid = uuid.UUID(request_id)
     assert parsed_uuid.version == 4
 
-    overhead_ms = headers.get("X-IronVeil-Overhead-Ms")  # type: ignore[union-attr]
+    overhead_ms = headers.get("X-IronVeil-Overhead-Ms")
     assert overhead_ms is not None
     assert int(overhead_ms) >= 0
 
 
-def _assert_observability_headers(headers: object) -> None:
+def _assert_observability_headers(headers: Mapping[str, str]) -> None:
     _assert_base_observability_headers(headers)
-    assert headers.get("X-IronVeil-Entities-Masked") == "0"  # type: ignore[union-attr]
-    assert headers.get("X-IronVeil-Secrets-Redacted") == "0"  # type: ignore[union-attr]
+    assert headers.get("X-IronVeil-Entities-Masked") == "0"
+    assert headers.get("X-IronVeil-Secrets-Redacted") == "0"
 
 
 def test_chat_completions_succeeds_with_valid_virtual_key() -> None:

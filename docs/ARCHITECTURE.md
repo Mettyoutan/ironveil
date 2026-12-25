@@ -61,6 +61,7 @@ Returned on every `/v1/chat/completions` response:
   "error": {
     "message": "Privacy inspection unavailable; request rejected (fail-closed).",
     "type": "ironveil_error",
+    "param": null,
     "code": "privacy_engine_unavailable"
   }
 }
@@ -68,11 +69,13 @@ Returned on every `/v1/chat/completions` response:
 
 | HTTP Status | `error.code` | Trigger |
 | :--- | :--- | :--- |
+| `400` | `invalid_request_error` | Malformed JSON body, non-object payload, or unsupported request parameter (e.g., `stream: true` before SSE support) |
 | `400` | `secret_blocked` | Secret detected and tenant has `strict_block_secrets = true` |
 | `400` | `prompt_injection_blocked` | Prompt injection classifier exceeds threshold (M3) |
 | `401` | `invalid_api_key` | Missing, unknown, or inactive Virtual Key |
 | `429` | `token_budget_exceeded` | Tenant exceeded monthly token budget (M3) |
 | `502` | `upstream_error` | Upstream Provider unreachable or returned 5xx |
+| `503` | `service_unavailable` | Authentication store unavailable (**Fail-Closed**) |
 | `503` | `privacy_engine_unavailable` | Detector timeout, model crash, or Vault failure (**Fail-Closed**) |
 
 ---
