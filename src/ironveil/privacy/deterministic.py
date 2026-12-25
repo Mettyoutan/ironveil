@@ -63,7 +63,6 @@ _POSITIVE_CONTEXT_RE: dict[str, re.Pattern[str]] = {
 }
 
 _ENTITY_PRIORITY: dict[str, int] = {
-    "SECRET": 10,
     "NIK": 4,
     "NPWP": 3,
     "PAYMENT_CARD": 2,

@@ -13,15 +13,9 @@ _UUID_RE = re.compile(
 )
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
-# Candidate tokens for Shannon entropy scanning (splits on '=' in key=value,
-# while still allowing trailing base64 '=' / '==' padding).
-_ENTROPY_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_+-])[A-Za-z0-9_+-]{20,}={0,2}(?![A-Za-z0-9_+-])"
-)
-
 # Structured & known-prefix secret patterns: (pattern, capture_group_index, score).
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], int, float], ...] = (
-    # PEM private key block or header
+    # PEM private key block
     (
         re.compile(
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
@@ -134,6 +128,10 @@ class SecretDetector:
     ) -> None:
         self._min_entropy_length = min_entropy_length
         self._entropy_threshold = entropy_threshold
+        # Splits on '=' in key=value while still allowing trailing base64 '=' / '==' padding.
+        self._entropy_token_re = re.compile(
+            rf"(?<![A-Za-z0-9_+-])[A-Za-z0-9_+-]{{{min_entropy_length},}}={{0,2}}(?![A-Za-z0-9_+-])"
+        )
 
     def detect(self, text: str) -> list[DetectedSpan]:
         """Detect non-overlapping Secret spans in a single text string."""
@@ -155,7 +153,7 @@ class SecretDetector:
                     )
                 )
 
-        for match in _ENTROPY_TOKEN_RE.finditer(text):
+        for match in self._entropy_token_re.finditer(text):
             token = match.group(0)
             if _is_high_entropy_secret(
                 token,

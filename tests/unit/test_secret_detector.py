@@ -73,6 +73,23 @@ def test_detects_high_entropy_secret_strings(detector: SecretDetector) -> None:
     assert spans[0].text == synthetic_secret
 
 
+def test_detects_high_entropy_hex_secret_and_respects_entropy_thresholds() -> None:
+    hex_secret = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    low_entropy_mixed = "aA1aA1aA1aA1aA1aA1aA1aA1"
+    default_detector = SecretDetector()
+
+    hex_spans = default_detector.detect(f"hmac={hex_secret}")
+    assert len(hex_spans) == 1
+    assert hex_spans[0].text == hex_secret
+    assert default_detector.detect(f"code={low_entropy_mixed}") == []
+
+    # Higher custom threshold rejects a token that passes the default 4.0 threshold.
+    strict_threshold_detector = SecretDetector(entropy_threshold=5.5)
+    sample = "wJalrXUtnFEMI7K7MDENG8bPxRfiCY9xK2mN5pQ8"
+    assert len(default_detector.detect(sample)) == 1
+    assert strict_threshold_detector.detect(sample) == []
+
+
 @pytest.mark.parametrize(
     "prose",
     [
