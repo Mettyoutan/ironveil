@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     ner_onnx_model_id: str = "onnx-community/gliner_multi-v2.1"
     ner_onnx_model_path: str | None = None
     ner_onnx_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    inspector_enabled: bool = False
 
 
 @lru_cache

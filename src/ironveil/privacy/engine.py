@@ -14,6 +14,7 @@ from ironveil.privacy.deterministic import (
     SECRET_ENTITY_TYPE,
     DetectedSpan,
     DeterministicIndonesianDetector,
+    SpanSource,
     resolve_overlaps,
 )
 from ironveil.privacy.errors import PrivacyEngineUnavailableError
@@ -44,6 +45,18 @@ class SecretBlockedError(Exception):
 
 
 @dataclass(frozen=True)
+class MaskedSpan:
+    """Resolved Sensitive Entity span with its assigned Placeholder or Redaction marker."""
+
+    entity_type: str
+    source: SpanSource
+    start: int
+    end: int
+    score: float
+    placeholder: str
+
+
+@dataclass(frozen=True)
 class MaskResult:
     """Result of masking Personal Data across all Request messages."""
 
@@ -52,6 +65,7 @@ class MaskResult:
     entity_counts: dict[str, int] = field(default_factory=dict)
     total_entities_masked: int = 0
     secrets_redacted: int = 0
+    spans: list[MaskedSpan] = field(default_factory=list)
 
 
 class PrivacyEngine(Protocol):
@@ -147,6 +161,7 @@ class DefaultPrivacyEngine:
         secret_to_marker: dict[str, str] = {}
         type_indices: dict[str, int] = {}
         entity_counts: dict[str, int] = {}
+        masked_spans: list[MaskedSpan] = []
         total_masked = 0
         secrets_redacted = 0
 
@@ -175,26 +190,36 @@ class DefaultPrivacyEngine:
                 for span in spans:
                     parts.append(text[cursor : span.start])
                     if span.entity_type == SECRET_ENTITY_TYPE:
-                        marker = secret_to_marker.get(span.text)
-                        if marker is None:
+                        replacement = secret_to_marker.get(span.text)
+                        if replacement is None:
                             next_secret_idx = len(secret_to_marker) + 1
-                            marker = f"<REDACTED_SECRET_{next_secret_idx}>"
-                            secret_to_marker[span.text] = marker
+                            replacement = f"<REDACTED_SECRET_{next_secret_idx}>"
+                            secret_to_marker[span.text] = replacement
                         secrets_redacted += 1
-                        parts.append(marker)
                     else:
                         key = (span.entity_type, span.text)
-                        placeholder = value_to_placeholder.get(key)
-                        if placeholder is None:
+                        replacement = value_to_placeholder.get(key)
+                        if replacement is None:
                             next_index = type_indices.get(span.entity_type, 0) + 1
                             type_indices[span.entity_type] = next_index
-                            placeholder = f"<IV_{span.entity_type}_{next_index}>"
-                            value_to_placeholder[key] = placeholder
-                            placeholder_to_value[placeholder] = span.text
+                            replacement = f"<IV_{span.entity_type}_{next_index}>"
+                            value_to_placeholder[key] = replacement
+                            placeholder_to_value[replacement] = span.text
 
                         entity_counts[span.entity_type] = entity_counts.get(span.entity_type, 0) + 1
                         total_masked += 1
-                        parts.append(placeholder)
+
+                    masked_spans.append(
+                        MaskedSpan(
+                            entity_type=span.entity_type,
+                            source=span.source,
+                            start=span.start,
+                            end=span.end,
+                            score=span.score,
+                            placeholder=replacement,
+                        )
+                    )
+                    parts.append(replacement)
                     cursor = span.end
 
                 parts.append(text[cursor:])
@@ -222,6 +247,7 @@ class DefaultPrivacyEngine:
             entity_counts=entity_counts,
             total_entities_masked=total_masked,
             secrets_redacted=secrets_redacted,
+            spans=masked_spans,
         )
 
 

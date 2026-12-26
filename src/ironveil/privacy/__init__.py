@@ -11,6 +11,7 @@ from ironveil.privacy.deterministic import (
 )
 from ironveil.privacy.engine import (
     DefaultPrivacyEngine,
+    MaskedSpan,
     MaskResult,
     PrivacyEngine,
     PrivacyEngineUnavailableError,
@@ -36,6 +37,7 @@ __all__ = [
     "FakeNeuralNerDetector",
     "GlinerOnnxDetector",
     "KEMENDAGRI_PROVINCE_CODES",
+    "MaskedSpan",
     "MaskResult",
     "NeuralNerDetector",
     "PrivacyEngine",

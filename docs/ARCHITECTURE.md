@@ -40,7 +40,8 @@ flowchart LR
 | `POST` | `/v1/chat/completions` | OpenAI-compatible chat completions (`stream: false` and `stream: true` SSE) | M1 |
 | `GET` | `/health` | Liveness check (process up) | M1 |
 | `GET` | `/ready` | Readiness check (Redis, Postgres, and Privacy Engine ready) | M1 |
-| `GET` | `/inspector` | Thin HTML Live Redaction Inspector (dev/demo only, gated by env flag) | M2 |
+| `GET` | `/inspector` | Thin HTML Live Redaction Inspector UI (dev/demo only, gated by `INSPECTOR_ENABLED`, no Virtual Key required, zero upstream/vault/audit side effects) | M2 |
+| `POST` | `/inspector/inspect` | Live Privacy Engine inspection endpoint returning sanitized text, detected spans, entity counts, secrets redacted, and inspection latency (dev/demo only, gated by `INSPECTOR_ENABLED`, no Virtual Key required, zero upstream/vault/audit side effects) | M2 |
 
 ### Authentication
 - Header: `Authorization: Bearer iv_<random_token>`

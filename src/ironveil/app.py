@@ -13,7 +13,7 @@ from typing import Any
 import asyncpg
 import redis.asyncio as redis
 from fastapi import FastAPI, Header, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from ironveil import __version__
@@ -28,6 +28,12 @@ from ironveil.audit import (
 )
 from ironveil.auth import PostgresTenantRepository, TenantAuthenticator, TenantRepository
 from ironveil.config import Settings, get_settings
+from ironveil.inspector import (
+    InspectorValidationError,
+    build_inspect_response,
+    parse_inspect_request,
+    render_inspector_html,
+)
 from ironveil.privacy import (
     DefaultPrivacyEngine,
     GlinerOnnxDetector,
@@ -591,6 +597,72 @@ def create_app(
         finally:
             if not cleanup_delegated:
                 await _cleanup_vault()
+
+    if cfg.inspector_enabled:
+        inspector_html = render_inspector_html()
+
+        @app.get("/inspector", response_class=HTMLResponse)
+        async def inspector_ui() -> HTMLResponse:
+            """Serve the dev/demo-only Live Redaction Inspector HTML UI."""
+            return HTMLResponse(content=inspector_html, status_code=200)
+
+        @app.post("/inspector/inspect")
+        async def inspector_inspect(request: Request) -> Response:
+            """Inspect text via PrivacyEngine with zero upstream/vault/audit side effects."""
+            request_id: str = request.state.request_id
+            try:
+                payload = await request.json()
+            except ValueError:
+                return _error_response(
+                    status_code=400,
+                    code="invalid_request_error",
+                    message="Request body must be valid JSON.",
+                )
+
+            try:
+                inspect_req = parse_inspect_request(payload)
+            except InspectorValidationError as exc:
+                return _error_response(
+                    status_code=400,
+                    code="invalid_request_error",
+                    message=str(exc),
+                )
+
+            engine: PrivacyEngine = app.state.privacy_engine
+            inspect_started = time.perf_counter()
+            try:
+                mask_result = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        engine.mask_messages,
+                        [{"role": "user", "content": inspect_req.text}],
+                        strict_block_secrets=inspect_req.strict_block_secrets,
+                    ),
+                    timeout=cfg.privacy_timeout_seconds,
+                )
+            except SecretBlockedError as exc:
+                logger.info("inspector_secret_blocked request_id=%s", request_id)
+                return _error_response(
+                    status_code=400,
+                    code="secret_blocked",
+                    message=str(exc),
+                )
+            except (TimeoutError, PrivacyEngineUnavailableError, Exception) as exc:
+                logger.warning(
+                    "inspector_privacy_engine_failed request_id=%s error=%s",
+                    request_id,
+                    type(exc).__name__,
+                )
+                return _error_response(
+                    status_code=503,
+                    code="privacy_engine_unavailable",
+                    message="Privacy inspection unavailable; request rejected (fail-closed).",
+                )
+
+            inspection_ms = (time.perf_counter() - inspect_started) * 1000
+            return JSONResponse(
+                status_code=200,
+                content=build_inspect_response(mask_result, inspection_ms=inspection_ms),
+            )
 
     return app
 
