@@ -58,21 +58,21 @@ class InMemoryVault:
         del ttl_seconds
         if not mapping:
             return
-        self._entries[vault_key(request_id)] = dict(mapping)
+        self._entries[request_id] = dict(mapping)
 
     async def get(self, request_id: str) -> dict[str, str]:
-        return dict(self._entries.get(vault_key(request_id), {}))
+        return dict(self._entries.get(request_id, {}))
 
     async def delete(self, request_id: str) -> None:
-        self._entries.pop(vault_key(request_id), None)
+        self._entries.pop(request_id, None)
 
     def has_entry(self, request_id: str) -> bool:
         """Return whether a vault entry currently exists for the Request."""
-        return vault_key(request_id) in self._entries
+        return request_id in self._entries
 
     @property
     def active_keys(self) -> list[str]:
-        """Return currently stored vault keys (helpful for test assertions)."""
+        """Return currently stored Request IDs (helpful for test assertions)."""
         return list(self._entries.keys())
 
 

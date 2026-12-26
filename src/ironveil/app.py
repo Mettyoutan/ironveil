@@ -17,15 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from ironveil import __version__
-from ironveil.audit import (
-    AuditLogger,
-    AuditOutcome,
-    AuditRecord,
-    PostgresAuditLogger,
-    emit_audit_record,
-    normalize_model_name,
-    resolve_success_outcome,
-)
+from ironveil.audit import AuditLogger, PostgresAuditLogger
 from ironveil.auth import PostgresTenantRepository, TenantAuthenticator, TenantRepository
 from ironveil.config import Settings, get_settings
 from ironveil.inspector import (
@@ -41,16 +33,10 @@ from ironveil.privacy import (
     PrivacyEngine,
     PrivacyEngineUnavailableError,
     SecretBlockedError,
-    rehydrate_chat_completion,
 )
-from ironveil.streaming import rehydrate_sse_stream
-from ironveil.upstream import (
-    OpenAICompatibleUpstream,
-    UpstreamClient,
-    UpstreamError,
-    UpstreamResponse,
-)
-from ironveil.vault import EphemeralVault, RedisVault, VaultError
+from ironveil.proxy import ProxyErrorOutcome, ProxyStreamOutcome, RequestProxy
+from ironveil.upstream import OpenAICompatibleUpstream, UpstreamClient
+from ironveil.vault import EphemeralVault, RedisVault
 
 logger = logging.getLogger("ironveil")
 
@@ -211,6 +197,14 @@ def create_app(
             )
             instance.state.upstream_client = created_upstream
 
+        instance.state.request_proxy = RequestProxy(
+            privacy_engine=active_privacy_engine,
+            ephemeral_vault=instance.state.ephemeral_vault,
+            upstream_client=instance.state.upstream_client,
+            audit_logger=instance.state.audit_logger,
+            privacy_timeout_seconds=cfg.privacy_timeout_seconds,
+        )
+
         try:
             yield
         finally:
@@ -282,6 +276,70 @@ def create_app(
         }
         return JSONResponse(status_code=status_code, content=body)
 
+    async def _run_privacy_inspection(
+        messages: list[dict[str, Any]],
+        *,
+        strict_block_secrets: bool,
+        request_id: str,
+        log_prefix: str = "",
+        tenant_id: uuid.UUID | None = None,
+        headers: dict[str, str] | None = None,
+        on_secret_blocked: Callable[[SecretBlockedError], Awaitable[None]] | None = None,
+        on_fail_closed: Callable[[], Awaitable[None]] | None = None,
+    ) -> MaskResult | Response:
+        engine: PrivacyEngine = app.state.privacy_engine
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    engine.mask_messages,
+                    messages,
+                    strict_block_secrets=strict_block_secrets,
+                ),
+                timeout=cfg.privacy_timeout_seconds,
+            )
+        except SecretBlockedError as exc:
+            if tenant_id is not None:
+                logger.info(
+                    "%ssecret_blocked request_id=%s tenant_id=%s",
+                    log_prefix,
+                    request_id,
+                    tenant_id,
+                )
+            else:
+                logger.info("%ssecret_blocked request_id=%s", log_prefix, request_id)
+            if on_secret_blocked is not None:
+                await on_secret_blocked(exc)
+            return _error_response(
+                status_code=400,
+                code="secret_blocked",
+                message=str(exc),
+                headers=headers,
+            )
+        except (TimeoutError, PrivacyEngineUnavailableError, Exception) as exc:
+            if tenant_id is not None:
+                logger.warning(
+                    "%sprivacy_engine_failed request_id=%s tenant_id=%s error=%s",
+                    log_prefix,
+                    request_id,
+                    tenant_id,
+                    type(exc).__name__,
+                )
+            else:
+                logger.warning(
+                    "%sprivacy_engine_failed request_id=%s error=%s",
+                    log_prefix,
+                    request_id,
+                    type(exc).__name__,
+                )
+            if on_fail_closed is not None:
+                await on_fail_closed()
+            return _error_response(
+                status_code=503,
+                code="privacy_engine_unavailable",
+                message="Privacy inspection unavailable; request rejected (fail-closed).",
+                headers=headers,
+            )
+
     @app.post("/v1/chat/completions")
     async def chat_completions(
         request: Request,
@@ -325,278 +383,41 @@ def create_app(
                 headers=privacy_headers,
             )
 
-        if not isinstance(payload, dict):
-            return _error_response(
-                status_code=400,
-                code="invalid_request_error",
-                message="Request body must be a JSON object.",
-                headers=privacy_headers,
-            )
-
-        raw_stream = payload.get("stream", False)
-        if not isinstance(raw_stream, bool):
-            return _error_response(
-                status_code=400,
-                code="invalid_request_error",
-                message="Field 'stream' must be a boolean.",
-                headers=privacy_headers,
-            )
-        is_streaming = raw_stream
-
-        raw_messages = payload.get("messages")
-        if raw_messages is not None and not isinstance(raw_messages, list):
-            return _error_response(
-                status_code=400,
-                code="invalid_request_error",
-                message="Field 'messages' must be a JSON array.",
-                headers=privacy_headers,
-            )
-
-        requested_model = normalize_model_name(payload.get("model"))
-        routed_model = requested_model
-        request_uuid = uuid.UUID(request_id)
-        started_at: float = request.state.started_at
-        audit_logger_instance: AuditLogger = app.state.audit_logger
-
-        async def _record_audit(
-            outcome: AuditOutcome,
-            *,
-            mask: MaskResult | None = None,
-        ) -> None:
-            total_latency_ms = max(0, int((time.perf_counter() - started_at) * 1000))
-            overhead_ms = (
-                max(0, request.state.overhead_ms)
-                if request.state.overhead_ms is not None
-                else total_latency_ms
-            )
-            await emit_audit_record(
-                audit_logger_instance,
-                AuditRecord(
-                    request_id=request_uuid,
-                    tenant_id=tenant.id,
-                    requested_model=requested_model,
-                    routed_model=routed_model,
-                    is_streaming=is_streaming,
-                    outcome=outcome,
-                    entity_counts=mask.entity_counts if mask is not None else {},
-                    secrets_redacted=mask.secrets_redacted if mask is not None else 0,
-                    proxy_overhead_ms=overhead_ms,
-                    total_latency_ms=total_latency_ms,
-                ),
-            )
-
-        engine: PrivacyEngine = app.state.privacy_engine
-        if isinstance(raw_messages, list):
-            try:
-                mask_result = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        engine.mask_messages,
-                        raw_messages,
-                        strict_block_secrets=tenant.strict_block_secrets,
-                    ),
-                    timeout=cfg.privacy_timeout_seconds,
-                )
-            except SecretBlockedError as exc:
-                logger.info(
-                    "secret_blocked request_id=%s tenant_id=%s",
-                    request_id,
-                    tenant.id,
-                )
-                await _record_audit(
-                    "blocked_secret",
-                    mask=MaskResult(
-                        messages=[],
-                        entity_counts=exc.entity_counts,
-                        secrets_redacted=exc.secrets_detected,
-                    ),
-                )
-                return _error_response(
-                    status_code=400,
-                    code="secret_blocked",
-                    message=str(exc),
-                    headers=privacy_headers,
-                )
-            except (TimeoutError, PrivacyEngineUnavailableError, Exception) as exc:
-                logger.warning(
-                    "privacy_engine_failed request_id=%s tenant_id=%s error=%s",
-                    request_id,
-                    tenant.id,
-                    type(exc).__name__,
-                )
-                await _record_audit("fail_closed")
-                return _error_response(
-                    status_code=503,
-                    code="privacy_engine_unavailable",
-                    message="Privacy inspection unavailable; request rejected (fail-closed).",
-                    headers=privacy_headers,
-                )
-            sanitized_payload: dict[str, Any] = {**payload, "messages": mask_result.messages}
-        else:
-            mask_result = MaskResult(messages=[])
-            sanitized_payload = payload
-
+        request_proxy: RequestProxy = app.state.request_proxy
+        outcome = await request_proxy.execute(
+            tenant=tenant,
+            payload=payload,
+            request_id=request_id,
+            started_at=request.state.started_at,
+        )
+        request.state.overhead_ms = outcome.overhead_ms
         privacy_headers = _privacy_headers(
-            entities_masked=mask_result.total_entities_masked,
-            secrets_redacted=mask_result.secrets_redacted,
-        )
-        default_success_outcome = resolve_success_outcome(
-            total_entities_masked=mask_result.total_entities_masked,
-            secrets_redacted=mask_result.secrets_redacted,
+            entities_masked=outcome.entities_masked,
+            secrets_redacted=outcome.secrets_redacted,
         )
 
-        vault: EphemeralVault = app.state.ephemeral_vault
-        upstream: UpstreamClient = app.state.upstream_client
-        vault_used = bool(mask_result.mapping)
-        cleanup_delegated = False
-
-        async def _cleanup_vault() -> None:
-            if not vault_used:
-                return
-            try:
-                await vault.delete(request_id)
-            except Exception as exc:
-                logger.warning(
-                    "ephemeral_vault_cleanup_failed request_id=%s tenant_id=%s error=%s",
-                    request_id,
-                    tenant.id,
-                    type(exc).__name__,
-                )
-
-        async def _vault_op[T](op: Awaitable[T], action: str) -> T:
-            try:
-                return await op
-            except VaultError:
-                raise
-            except Exception as exc:
-                raise VaultError(f"Unexpected vault {action} error: {type(exc).__name__}") from exc
-
-        try:
-            if vault_used:
-                await _vault_op(
-                    vault.put(
-                        request_id,
-                        mask_result.mapping,
-                        ttl_seconds=cfg.vault_ttl_seconds,
-                    ),
-                    "write",
-                )
-
-            request.state.overhead_ms = max(0, int((time.perf_counter() - started_at) * 1000))
-
-            if is_streaming:
-                upstream_result = await upstream.stream_chat_completions(sanitized_payload)
-                if isinstance(upstream_result, UpstreamResponse):
-                    await _record_audit("upstream_error", mask=mask_result)
-                    return JSONResponse(
-                        status_code=upstream_result.status_code,
-                        content=upstream_result.payload,
-                        headers=privacy_headers,
-                    )
-
-                try:
-                    vault_get_started = time.perf_counter()
-                    stored_mapping = (
-                        await _vault_op(vault.get(request_id), "read") if vault_used else {}
-                    )
-                    if vault_used:
-                        request.state.overhead_ms += int(
-                            (time.perf_counter() - vault_get_started) * 1000
-                        )
-                except BaseException:
-                    await upstream_result.aclose()
-                    raise
-
-                stream_cleaned = False
-                stream_outcome: AuditOutcome = default_success_outcome
-
-                async def _cleanup_stream_resources() -> None:
-                    nonlocal stream_cleaned
-                    if stream_cleaned:
-                        return
-                    stream_cleaned = True
-                    try:
-                        await upstream_result.aclose()
-                    finally:
-                        try:
-                            await _cleanup_vault()
-                        finally:
-                            await _record_audit(stream_outcome, mask=mask_result)
-
-                async def _event_stream() -> AsyncIterator[str]:
-                    nonlocal stream_outcome
-                    try:
-                        async for event in rehydrate_sse_stream(
-                            upstream_result.lines, stored_mapping
-                        ):
-                            yield event
-                    except Exception:
-                        stream_outcome = "upstream_error"
-                        raise
-                    finally:
-                        await _cleanup_stream_resources()
-
-                cleanup_delegated = True
-                return StreamingResponse(
-                    _event_stream(),
-                    status_code=upstream_result.status_code,
-                    media_type="text/event-stream",
-                    headers={**privacy_headers, "Cache-Control": "no-cache"},
-                    background=BackgroundTask(_cleanup_stream_resources),
-                )
-
-            upstream_response = await upstream.chat_completions(sanitized_payload)
-
-            if vault_used:
-                stored_mapping = await _vault_op(vault.get(request_id), "read")
-                response_payload = rehydrate_chat_completion(
-                    upstream_response.payload,
-                    stored_mapping,
-                )
-            else:
-                response_payload = upstream_response.payload
-
-            non_stream_outcome: AuditOutcome = (
-                "upstream_error"
-                if upstream_response.status_code >= 400
-                else default_success_outcome
-            )
-            await _record_audit(non_stream_outcome, mask=mask_result)
-            return JSONResponse(
-                status_code=upstream_response.status_code,
-                content=response_payload,
-                headers=privacy_headers,
-            )
-        except UpstreamError as exc:
-            logger.warning(
-                "upstream_request_failed request_id=%s tenant_id=%s error=%s",
-                request_id,
-                tenant.id,
-                type(exc).__name__,
-            )
-            await _record_audit("upstream_error", mask=mask_result)
+        if isinstance(outcome, ProxyErrorOutcome):
             return _error_response(
-                status_code=502,
-                code="upstream_error",
-                message="Upstream Provider is unavailable or returned an error.",
+                status_code=outcome.status_code,
+                code=outcome.code,
+                message=outcome.message,
                 headers=privacy_headers,
             )
-        except VaultError as exc:
-            logger.warning(
-                "ephemeral_vault_failed request_id=%s tenant_id=%s error=%s",
-                request_id,
-                tenant.id,
-                type(exc).__name__,
+
+        if isinstance(outcome, ProxyStreamOutcome):
+            return StreamingResponse(
+                outcome.events,
+                status_code=outcome.status_code,
+                media_type="text/event-stream",
+                headers={**privacy_headers, "Cache-Control": "no-cache"},
+                background=BackgroundTask(outcome.cleanup),
             )
-            await _record_audit("fail_closed", mask=mask_result)
-            return _error_response(
-                status_code=503,
-                code="privacy_engine_unavailable",
-                message="Privacy inspection unavailable; request rejected (fail-closed).",
-                headers=privacy_headers,
-            )
-        finally:
-            if not cleanup_delegated:
-                await _cleanup_vault()
+
+        return JSONResponse(
+            status_code=outcome.status_code,
+            content=outcome.payload,
+            headers=privacy_headers,
+        )
 
     if cfg.inspector_enabled:
         inspector_html = render_inspector_html()
@@ -628,35 +449,16 @@ def create_app(
                     message=str(exc),
                 )
 
-            engine: PrivacyEngine = app.state.privacy_engine
             inspect_started = time.perf_counter()
-            try:
-                mask_result = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        engine.mask_messages,
-                        [{"role": "user", "content": inspect_req.text}],
-                        strict_block_secrets=inspect_req.strict_block_secrets,
-                    ),
-                    timeout=cfg.privacy_timeout_seconds,
-                )
-            except SecretBlockedError as exc:
-                logger.info("inspector_secret_blocked request_id=%s", request_id)
-                return _error_response(
-                    status_code=400,
-                    code="secret_blocked",
-                    message=str(exc),
-                )
-            except (TimeoutError, PrivacyEngineUnavailableError, Exception) as exc:
-                logger.warning(
-                    "inspector_privacy_engine_failed request_id=%s error=%s",
-                    request_id,
-                    type(exc).__name__,
-                )
-                return _error_response(
-                    status_code=503,
-                    code="privacy_engine_unavailable",
-                    message="Privacy inspection unavailable; request rejected (fail-closed).",
-                )
+            inspection = await _run_privacy_inspection(
+                [{"role": "user", "content": inspect_req.text}],
+                strict_block_secrets=inspect_req.strict_block_secrets,
+                request_id=request_id,
+                log_prefix="inspector_",
+            )
+            if isinstance(inspection, Response):
+                return inspection
+            mask_result = inspection
 
             inspection_ms = (time.perf_counter() - inspect_started) * 1000
             return JSONResponse(

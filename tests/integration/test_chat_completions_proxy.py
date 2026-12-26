@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator, Mapping, MutableMapping
@@ -920,3 +921,51 @@ async def test_chat_completions_stream_cleans_up_if_disconnected_before_first_ch
 
     assert vault.active_keys == []
     assert fake_upstream.stream_closed_count == 1
+
+
+@pytest.mark.parametrize("is_streaming", [False, True])
+def test_chat_completions_overhead_header_includes_vault_read_for_both_modes(
+    is_streaming: bool,
+) -> None:
+    class SlowGetVault(InMemoryVault):
+        async def get(self, request_id: str) -> dict[str, str]:
+            await asyncio.sleep(0.04)
+            return await super().get(request_id)
+
+    vault = SlowGetVault()
+    upstream = (
+        FakeUpstream(stream_lines=[_sse_data_line("Halo <IV_NIK_1>"), "data: [DONE]"])
+        if is_streaming
+        else FakeUpstream(
+            response=UpstreamResponse(
+                status_code=200,
+                payload={
+                    **_sample_completion(),
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "Halo <IV_NIK_1>"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+        )
+    )
+    app, vkey, _, _ = _build_proxy_app(upstream=upstream, vault=vault)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "gpt-4o-mini",
+                "stream": is_streaming,
+                "messages": [{"role": "user", "content": "NIK saya 3273011508950001."}],
+            },
+        )
+
+    assert response.status_code == 200
+    assert "3273011508950001" in response.text
+    assert int(response.headers["X-IronVeil-Overhead-Ms"]) >= 30
+    assert vault.active_keys == []

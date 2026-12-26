@@ -14,18 +14,20 @@ async def test_in_memory_vault_put_get_and_delete() -> None:
     vault = InMemoryVault()
     mapping = {"<IV_NIK_1>": "3174011508950001", "<IV_PHONE_1>": "081234567890"}
 
-    await vault.put("req-1", mapping, ttl_seconds=120)
+    await vault.put("req-1", mapping)
     assert await vault.get("req-1") == mapping
     assert vault.has_entry("req-1") is True
+    assert vault.active_keys == ["req-1"]
 
     await vault.delete("req-1")
     assert await vault.get("req-1") == {}
     assert vault.has_entry("req-1") is False
+    assert vault.active_keys == []
 
 
 async def test_in_memory_vault_skips_empty_mapping() -> None:
     vault = InMemoryVault()
-    await vault.put("req-empty", {}, ttl_seconds=120)
+    await vault.put("req-empty", {})
     assert vault.has_entry("req-empty") is False
     assert await vault.get("req-empty") == {}
 
