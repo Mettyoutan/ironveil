@@ -9,72 +9,12 @@ from collections.abc import AsyncIterator, Mapping, MutableMapping
 from typing import Any
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from ironveil.app import create_app
-from ironveil.audit import InMemoryAuditLogger
-from ironveil.auth import InMemoryTenantRepository, Tenant, VirtualKey, generate_virtual_key
-from ironveil.config import Settings
-from ironveil.privacy import DefaultPrivacyEngine, PrivacyEngine
+from ironveil.auth import Tenant
 from ironveil.upstream import FakeUpstream, UpstreamError, UpstreamResponse
-from ironveil.vault import EphemeralVault, InMemoryVault, VaultError
-
-_SHARED_PRIVACY_ENGINE = DefaultPrivacyEngine()
-
-
-def _make_settings() -> Settings:
-    return Settings(readiness_timeout_seconds=0.1)
-
-
-def _sample_completion() -> dict[str, object]:
-    return {
-        "id": "chatcmpl-test-001",
-        "object": "chat.completion",
-        "created": 1735128000,
-        "model": "gpt-4o-mini",
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": "Halo dari upstream."},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18},
-    }
-
-
-def _build_proxy_app(
-    *,
-    is_active: bool = True,
-    strict_block_secrets: bool = False,
-    upstream: FakeUpstream | None = None,
-    vault: EphemeralVault | None = None,
-    privacy_engine: PrivacyEngine | None = None,
-) -> tuple[FastAPI, VirtualKey, FakeUpstream, InMemoryVault | EphemeralVault]:
-    vkey = generate_virtual_key()
-    tenant = Tenant(
-        id=uuid.uuid4(),
-        name="CS Bank Demo",
-        api_key_hash=vkey.key_hash,
-        api_key_prefix=vkey.key_prefix,
-        is_active=is_active,
-        strict_block_secrets=strict_block_secrets,
-    )
-    fake_upstream = upstream or FakeUpstream(
-        response=UpstreamResponse(status_code=200, payload=_sample_completion())
-    )
-    active_vault: EphemeralVault = vault if vault is not None else InMemoryVault()
-    app = create_app(
-        settings=_make_settings(),
-        readiness_checks={},
-        tenant_repository=InMemoryTenantRepository([tenant]),
-        upstream_client=fake_upstream,
-        ephemeral_vault=active_vault,
-        privacy_engine=privacy_engine or _SHARED_PRIVACY_ENGINE,
-        audit_logger=InMemoryAuditLogger(),
-    )
-    return app, vkey, fake_upstream, active_vault
+from ironveil.vault import InMemoryVault, VaultError
+from tests.integration.harness import build_test_app, sample_completion, sse_data_line
 
 
 def _assert_base_observability_headers(headers: Mapping[str, str]) -> None:
@@ -95,8 +35,8 @@ def _assert_observability_headers(headers: Mapping[str, str]) -> None:
 
 
 def test_chat_completions_succeeds_with_valid_virtual_key() -> None:
-    upstream_payload = _sample_completion()
-    app, vkey, upstream, _ = _build_proxy_app(
+    upstream_payload = sample_completion()
+    harness = build_test_app(
         upstream=FakeUpstream(response=UpstreamResponse(status_code=200, payload=upstream_payload))
     )
 
@@ -106,16 +46,16 @@ def test_chat_completions_succeeds_with_valid_virtual_key() -> None:
         "messages": [{"role": "user", "content": "Halo, cek status layanan."}],
     }
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json=request_body,
         )
 
     assert response.status_code == 200
     assert response.json() == upstream_payload
-    assert upstream.received_payloads == [request_body]
+    assert harness.upstream.received_payloads == [request_body]
     _assert_observability_headers(response.headers)
 
 
@@ -131,9 +71,9 @@ def test_chat_completions_succeeds_with_valid_virtual_key() -> None:
 def test_chat_completions_rejects_missing_malformed_or_unknown_virtual_key(
     headers: dict[str, str],
 ) -> None:
-    app, _, upstream, _ = _build_proxy_app()
+    harness = build_test_app()
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
             headers=headers,
@@ -145,35 +85,35 @@ def test_chat_completions_rejects_missing_malformed_or_unknown_virtual_key(
     assert body["error"]["code"] == "invalid_api_key"
     assert body["error"]["type"] == "ironveil_error"
     assert body["error"]["param"] is None
-    assert upstream.received_payloads == []
+    assert harness.upstream.received_payloads == []
     _assert_observability_headers(response.headers)
 
 
 def test_chat_completions_rejects_inactive_tenant_virtual_key() -> None:
-    app, vkey, upstream, _ = _build_proxy_app(is_active=False)
+    harness = build_test_app(is_active=False)
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "halo"}]},
         )
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "invalid_api_key"
-    assert upstream.received_payloads == []
+    assert harness.upstream.received_payloads == []
     _assert_observability_headers(response.headers)
 
 
 def test_chat_completions_returns_502_on_upstream_error() -> None:
-    app, vkey, _, _ = _build_proxy_app(
+    harness = build_test_app(
         upstream=FakeUpstream(error=UpstreamError("upstream returned HTTP 503"))
     )
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "halo"}]},
         )
 
@@ -185,13 +125,13 @@ def test_chat_completions_returns_502_on_upstream_error() -> None:
 
 
 def test_chat_completions_returns_400_on_malformed_json_body() -> None:
-    app, vkey, upstream, _ = _build_proxy_app()
+    harness = build_test_app()
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
             headers={
-                "Authorization": f"Bearer {vkey.raw}",
+                **harness.auth_headers,
                 "Content-Type": "application/json",
             },
             content="{not-valid-json",
@@ -199,17 +139,17 @@ def test_chat_completions_returns_400_on_malformed_json_body() -> None:
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "invalid_request_error"
-    assert upstream.received_payloads == []
+    assert harness.upstream.received_payloads == []
     _assert_observability_headers(response.headers)
 
 
 def test_chat_completions_rejects_non_boolean_stream_field() -> None:
-    app, vkey, upstream, _ = _build_proxy_app()
+    harness = build_test_app()
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={
                 "model": "gpt-4o-mini",
                 "stream": "yes",
@@ -219,7 +159,7 @@ def test_chat_completions_rejects_non_boolean_stream_field() -> None:
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "invalid_request_error"
-    assert upstream.received_payloads == []
+    assert harness.upstream.received_payloads == []
     _assert_observability_headers(response.headers)
 
 
@@ -228,27 +168,18 @@ def test_chat_completions_returns_503_when_auth_store_unavailable() -> None:
         async def get_by_key_hash(self, key_hash: str) -> Tenant | None:
             raise RuntimeError("PostgreSQL pool is unavailable")
 
-    vkey = generate_virtual_key()
-    upstream = FakeUpstream(
-        response=UpstreamResponse(status_code=200, payload=_sample_completion())
-    )
-    app = create_app(
-        settings=_make_settings(),
-        readiness_checks={},
-        tenant_repository=FailingTenantRepo(),
-        upstream_client=upstream,
-    )
+    harness = build_test_app(tenant_repository=FailingTenantRepo())
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "halo"}]},
         )
 
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "service_unavailable"
-    assert upstream.received_payloads == []
+    assert harness.upstream.received_payloads == []
     _assert_observability_headers(response.headers)
 
 
@@ -262,17 +193,9 @@ def test_non_iv_bearer_token_rejected_before_hitting_repository() -> None:
             return None
 
     repo = CountingTenantRepo()
-    upstream = FakeUpstream(
-        response=UpstreamResponse(status_code=200, payload=_sample_completion())
-    )
-    app = create_app(
-        settings=_make_settings(),
-        readiness_checks={},
-        tenant_repository=repo,
-        upstream_client=upstream,
-    )
+    harness = build_test_app(tenant_repository=repo)
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
             headers={"Authorization": "Bearer sk-not-ironveil-key"},
@@ -286,9 +209,9 @@ def test_non_iv_bearer_token_rejected_before_hitting_repository() -> None:
 
 
 def test_observability_headers_attached_to_health_and_404_responses() -> None:
-    app, _, _, _ = _build_proxy_app()
+    harness = build_test_app()
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         health_response = client.get("/health")
         not_found_response = client.get("/v1/does-not-exist")
 
@@ -299,26 +222,12 @@ def test_observability_headers_attached_to_health_and_404_responses() -> None:
 
 
 def test_chat_completions_masks_all_roles_rehydrates_and_cleans_vault() -> None:
-    upstream_reply = {
-        "id": "chatcmpl-masked-001",
-        "object": "chat.completion",
-        "created": 1735128000,
-        "model": "gpt-4o-mini",
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": "Verifikasi NIK <IV_NIK_1> dan HP <iv_phone_1> berhasil.",
-                },
-                "finish_reason": "stop",
-            }
-        ],
-    }
-    vault = InMemoryVault()
-    app, vkey, upstream, _ = _build_proxy_app(
+    upstream_reply = sample_completion(
+        "Verifikasi NIK <IV_NIK_1> dan HP <iv_phone_1> berhasil.",
+        completion_id="chatcmpl-masked-001",
+    )
+    harness = build_test_app(
         upstream=FakeUpstream(response=UpstreamResponse(status_code=200, payload=upstream_reply)),
-        vault=vault,
     )
 
     raw_nik = "3273011508950001"
@@ -332,19 +241,19 @@ def test_chat_completions_masks_all_roles_rehydrates_and_cleans_vault() -> None:
         ],
     }
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json=request_body,
         )
 
     assert response.status_code == 200
-    assert len(upstream.received_payloads) == 1
-    sent_payload_text = str(upstream.received_payloads[0])
+    assert len(harness.upstream.received_payloads) == 1
+    sent_payload_text = str(harness.upstream.received_payloads[0])
     assert raw_nik not in sent_payload_text
     assert raw_phone not in sent_payload_text
-    assert upstream.received_payloads[0]["messages"] == [
+    assert harness.upstream.received_payloads[0]["messages"] == [
         {"role": "system", "content": "Bantu nasabah NIK <IV_NIK_1>."},
         {"role": "user", "content": "NIK saya <IV_NIK_1>, hubungi <IV_PHONE_1>."},
         {"role": "assistant", "content": "Baik, NIK <IV_NIK_1> sedang diperiksa."},
@@ -358,20 +267,18 @@ def test_chat_completions_masks_all_roles_rehydrates_and_cleans_vault() -> None:
     _assert_base_observability_headers(response.headers)
     assert response.headers["X-IronVeil-Entities-Masked"] == "4"
     assert response.headers["X-IronVeil-Secrets-Redacted"] == "0"
-    assert vault.active_keys == []
+    assert harness.vault.active_keys == []
 
 
 def test_chat_completions_cleans_vault_in_finally_when_upstream_fails() -> None:
-    vault = InMemoryVault()
-    app, vkey, _, _ = _build_proxy_app(
+    harness = build_test_app(
         upstream=FakeUpstream(error=UpstreamError("upstream timeout")),
-        vault=vault,
     )
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={
                 "model": "gpt-4o-mini",
                 "messages": [{"role": "user", "content": "NIK saya 3273011508950001."}],
@@ -381,17 +288,17 @@ def test_chat_completions_cleans_vault_in_finally_when_upstream_fails() -> None:
     assert response.status_code == 502
     assert response.json()["error"]["code"] == "upstream_error"
     assert response.headers["X-IronVeil-Entities-Masked"] == "1"
-    assert vault.active_keys == []
+    assert harness.vault.active_keys == []
 
 
 def test_chat_completions_preserves_hard_negatives_without_masking() -> None:
-    app, vkey, upstream, vault = _build_proxy_app()
+    harness = build_test_app()
     content = "Order ID: 8801234567890123 dan Virtual Account: 3273011508950001."
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={
                 "model": "gpt-4o-mini",
                 "messages": [{"role": "user", "content": content}],
@@ -399,10 +306,9 @@ def test_chat_completions_preserves_hard_negatives_without_masking() -> None:
         )
 
     assert response.status_code == 200
-    assert upstream.received_payloads[0]["messages"][0]["content"] == content
+    assert harness.upstream.received_payloads[0]["messages"][0]["content"] == content
     assert response.headers["X-IronVeil-Entities-Masked"] == "0"
-    assert isinstance(vault, InMemoryVault)
-    assert vault.active_keys == []
+    assert harness.vault.active_keys == []
 
 
 def test_chat_completions_fails_closed_when_ephemeral_vault_write_fails() -> None:
@@ -421,12 +327,12 @@ def test_chat_completions_fails_closed_when_ephemeral_vault_write_fails() -> Non
         async def delete(self, request_id: str) -> None:
             return None
 
-    app, vkey, upstream, _ = _build_proxy_app(vault=FailingVault())
+    harness = build_test_app(vault=FailingVault())
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={
                 "model": "gpt-4o-mini",
                 "messages": [{"role": "user", "content": "NIK saya 3273011508950001."}],
@@ -435,7 +341,7 @@ def test_chat_completions_fails_closed_when_ephemeral_vault_write_fails() -> Non
 
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "privacy_engine_unavailable"
-    assert upstream.received_payloads == []
+    assert harness.upstream.received_payloads == []
 
 
 def test_chat_completions_cleans_vault_in_finally_when_vault_get_fails() -> None:
@@ -456,12 +362,12 @@ def test_chat_completions_cleans_vault_in_finally_when_vault_get_fails() -> None
         async def delete(self, request_id: str) -> None:
             deleted_request_ids.append(request_id)
 
-    app, vkey, _, _ = _build_proxy_app(vault=FailingGetVault())
+    harness = build_test_app(vault=FailingGetVault())
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={
                 "model": "gpt-4o-mini",
                 "messages": [{"role": "user", "content": "NIK saya 3273011508950001."}],
@@ -486,27 +392,12 @@ def test_chat_completions_redacts_secrets_one_way_without_vault_or_rehydration()
             recorded_mappings.append(dict(mapping))
             await super().put(request_id, mapping, ttl_seconds=ttl_seconds)
 
-    upstream_reply = {
-        "id": "chatcmpl-secret-redact-001",
-        "object": "chat.completion",
-        "created": 1735128000,
-        "model": "gpt-4o-mini",
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": (
-                        "NIK <IV_NIK_1> terverifikasi; "
-                        "kredensial <REDACTED_SECRET_1> tidak dipulihkan."
-                    ),
-                },
-                "finish_reason": "stop",
-            }
-        ],
-    }
+    upstream_reply = sample_completion(
+        "NIK <IV_NIK_1> terverifikasi; kredensial <REDACTED_SECRET_1> tidak dipulihkan.",
+        completion_id="chatcmpl-secret-redact-001",
+    )
     vault = SpyVault()
-    app, vkey, upstream, _ = _build_proxy_app(
+    harness = build_test_app(
         upstream=FakeUpstream(response=UpstreamResponse(status_code=200, payload=upstream_reply)),
         vault=vault,
     )
@@ -526,19 +417,19 @@ def test_chat_completions_redacts_secrets_one_way_without_vault_or_rehydration()
         ],
     }
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json=request_body,
         )
 
     assert response.status_code == 200
-    sent_text = str(upstream.received_payloads[0])
+    sent_text = str(harness.upstream.received_payloads[0])
     assert raw_secret not in sent_text
     assert aws_secret not in sent_text
     assert raw_nik not in sent_text
-    assert upstream.received_payloads[0]["messages"] == [
+    assert harness.upstream.received_payloads[0]["messages"] == [
         {"role": "system", "content": "Jangan pakai <REDACTED_SECRET_1>."},
         {"role": "user", "content": "NIK <IV_NIK_1> error dengan <REDACTED_SECRET_1>."},
         {
@@ -583,16 +474,12 @@ def test_chat_completions_redacts_secrets_one_way_without_vault_or_rehydration()
 def test_chat_completions_blocks_secret_with_400_when_strict_block_secrets_enabled(
     messages: list[dict[str, Any]],
 ) -> None:
-    vault = InMemoryVault()
-    app, vkey, upstream, _ = _build_proxy_app(
-        strict_block_secrets=True,
-        vault=vault,
-    )
+    harness = build_test_app(strict_block_secrets=True)
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={
                 "model": "gpt-4o-mini",
                 "messages": messages,
@@ -604,51 +491,36 @@ def test_chat_completions_blocks_secret_with_400_when_strict_block_secrets_enabl
     assert body["error"]["code"] == "secret_blocked"
     assert body["error"]["type"] == "ironveil_error"
     assert body["error"]["param"] is None
-    assert upstream.received_payloads == []
-    assert vault.active_keys == []
+    assert harness.upstream.received_payloads == []
+    assert harness.vault.active_keys == []
     _assert_observability_headers(response.headers)
 
 
-def _sse_data_line(content: str | None, *, finish_reason: str | None = None) -> str:
-    delta: dict[str, object] = {}
-    if content is not None:
-        delta["content"] = content
-    chunk = {
-        "id": "chatcmpl-sse-001",
-        "object": "chat.completion.chunk",
-        "created": 1735128000,
-        "model": "gpt-4o-mini",
-        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
-    }
-    return f"data: {json.dumps(chunk)}"
-
-
 def test_chat_completions_streams_sse_with_split_chunk_rehydration_and_vault_cleanup() -> None:
-    vault = InMemoryVault()
     fake_upstream = FakeUpstream(
         stream_lines=[
-            _sse_data_line("Verifikasi NIK <IV_N"),
+            sse_data_line("Verifikasi NIK <IV_N"),
             "",
-            _sse_data_line("IK_1>, HP <iv_ph"),
+            sse_data_line("IK_1>, HP <iv_ph"),
             "",
-            _sse_data_line("one_1>, Secret <REDACTED_SECRET_1>."),
+            sse_data_line("one_1>, Secret <REDACTED_SECRET_1>."),
             "",
-            _sse_data_line(None, finish_reason="stop"),
+            sse_data_line(None, finish_reason="stop"),
             "",
             "data: [DONE]",
             "",
         ]
     )
-    app, vkey, upstream, _ = _build_proxy_app(upstream=fake_upstream, vault=vault)
+    harness = build_test_app(upstream=fake_upstream)
 
     raw_nik = "3273011508950001"
     raw_phone = "081234567890"
     raw_secret = "sk-proj-TestFakeKey9a8b7c6d5e4f3g2h1i0j9k8l"
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={
                 "model": "gpt-4o-mini",
                 "stream": True,
@@ -667,8 +539,8 @@ def test_chat_completions_streams_sse_with_split_chunk_rehydration_and_vault_cle
     assert response.headers["X-IronVeil-Entities-Masked"] == "2"
     assert response.headers["X-IronVeil-Secrets-Redacted"] == "1"
 
-    assert len(upstream.received_payloads) == 1
-    sent_text = str(upstream.received_payloads[0])
+    assert len(fake_upstream.received_payloads) == 1
+    sent_text = str(fake_upstream.received_payloads[0])
     assert raw_nik not in sent_text
     assert raw_phone not in sent_text
     assert raw_secret not in sent_text
@@ -683,21 +555,19 @@ def test_chat_completions_streams_sse_with_split_chunk_rehydration_and_vault_cle
         json.loads(item)["choices"][0]["delta"].get("content", "") for item in data_lines[:-1]
     )
     assert assembled == f"Verifikasi NIK {raw_nik}, HP {raw_phone}, Secret <REDACTED_SECRET_1>."
-    assert vault.active_keys == []
+    assert harness.vault.active_keys == []
     assert fake_upstream.stream_closed_count == 1
 
 
 def test_chat_completions_stream_returns_502_and_cleans_vault_on_pre_stream_error() -> None:
-    vault = InMemoryVault()
-    app, vkey, _, _ = _build_proxy_app(
+    harness = build_test_app(
         upstream=FakeUpstream(error=UpstreamError("upstream unavailable")),
-        vault=vault,
     )
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={
                 "model": "gpt-4o-mini",
                 "stream": True,
@@ -709,23 +579,21 @@ def test_chat_completions_stream_returns_502_and_cleans_vault_on_pre_stream_erro
     assert response.json()["error"]["code"] == "upstream_error"
     _assert_base_observability_headers(response.headers)
     assert response.headers["X-IronVeil-Entities-Masked"] == "1"
-    assert vault.active_keys == []
+    assert harness.vault.active_keys == []
 
 
 def test_chat_completions_stream_cleans_vault_when_stream_errors_mid_flight() -> None:
-    vault = InMemoryVault()
-
     async def failing_stream(_payload: dict[str, object]) -> AsyncIterator[str]:
-        yield _sse_data_line("Mulai <IV_N")
+        yield sse_data_line("Mulai <IV_N")
         raise RuntimeError("mid-stream upstream reset")
 
     fake_upstream = FakeUpstream(stream_factory=failing_stream)
-    app, vkey, _, _ = _build_proxy_app(upstream=fake_upstream, vault=vault)
+    harness = build_test_app(upstream=fake_upstream)
 
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(harness.app, raise_server_exceptions=False) as client:
         client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={
                 "model": "gpt-4o-mini",
                 "stream": True,
@@ -733,28 +601,27 @@ def test_chat_completions_stream_cleans_vault_when_stream_errors_mid_flight() ->
             },
         )
 
-    assert vault.active_keys == []
+    assert harness.vault.active_keys == []
     assert fake_upstream.stream_closed_count == 1
 
 
 def test_chat_completions_stream_cleans_vault_when_client_aborts_early() -> None:
-    vault = InMemoryVault()
     fake_upstream = FakeUpstream(
         stream_lines=[
-            _sse_data_line("Bagian 1 "),
-            _sse_data_line("NIK <IV_NIK_1>"),
-            _sse_data_line("Bagian 3"),
+            sse_data_line("Bagian 1 "),
+            sse_data_line("NIK <IV_NIK_1>"),
+            sse_data_line("Bagian 3"),
             "data: [DONE]",
         ]
     )
-    app, vkey, _, _ = _build_proxy_app(upstream=fake_upstream, vault=vault)
+    harness = build_test_app(upstream=fake_upstream)
 
     with (
-        TestClient(app) as client,
+        TestClient(harness.app) as client,
         client.stream(
             "POST",
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={
                 "model": "gpt-4o-mini",
                 "stream": True,
@@ -766,22 +633,20 @@ def test_chat_completions_stream_cleans_vault_when_client_aborts_early() -> None
         first_line = next(response.iter_lines())
         assert first_line.startswith("data: ")
 
-    assert vault.active_keys == []
+    assert harness.vault.active_keys == []
     assert fake_upstream.stream_closed_count == 1
 
 
 def test_chat_completions_stream_passes_through_4xx_json_and_cleans_vault() -> None:
-    vault = InMemoryVault()
     error_payload = {"error": {"message": "Unknown model", "type": "invalid_request_error"}}
-    app, vkey, _, _ = _build_proxy_app(
+    harness = build_test_app(
         upstream=FakeUpstream(response=UpstreamResponse(status_code=400, payload=error_payload)),
-        vault=vault,
     )
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={
                 "model": "bad-model",
                 "stream": True,
@@ -793,7 +658,7 @@ def test_chat_completions_stream_passes_through_4xx_json_and_cleans_vault() -> N
     assert response.json() == error_payload
     _assert_base_observability_headers(response.headers)
     assert response.headers["X-IronVeil-Entities-Masked"] == "1"
-    assert vault.active_keys == []
+    assert harness.vault.active_keys == []
 
 
 def test_chat_completions_stream_does_not_read_vault_when_upstream_returns_4xx() -> None:
@@ -807,15 +672,15 @@ def test_chat_completions_stream_does_not_read_vault_when_upstream_returns_4xx()
 
     vault = SpyGetVault()
     error_payload = {"error": {"message": "Bad model", "type": "invalid_request_error"}}
-    app, vkey, _, _ = _build_proxy_app(
+    harness = build_test_app(
         upstream=FakeUpstream(response=UpstreamResponse(status_code=400, payload=error_payload)),
         vault=vault,
     )
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={
                 "model": "bad-model",
                 "stream": True,
@@ -848,16 +713,16 @@ def test_chat_completions_stream_closes_upstream_and_vault_when_vault_get_fails(
 
     fake_upstream = FakeUpstream(
         stream_lines=[
-            _sse_data_line("Halo <IV_NIK_1>"),
+            sse_data_line("Halo <IV_NIK_1>"),
             "data: [DONE]",
         ]
     )
-    app, vkey, _, _ = _build_proxy_app(upstream=fake_upstream, vault=FailingGetVault())
+    harness = build_test_app(upstream=fake_upstream, vault=FailingGetVault())
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={
                 "model": "gpt-4o-mini",
                 "stream": True,
@@ -872,14 +737,13 @@ def test_chat_completions_stream_closes_upstream_and_vault_when_vault_get_fails(
 
 
 async def test_chat_completions_stream_cleans_up_if_disconnected_before_first_chunk() -> None:
-    vault = InMemoryVault()
     fake_upstream = FakeUpstream(
         stream_lines=[
-            _sse_data_line("Halo <IV_NIK_1>"),
+            sse_data_line("Halo <IV_NIK_1>"),
             "data: [DONE]",
         ]
     )
-    app, vkey, _, _ = _build_proxy_app(upstream=fake_upstream, vault=vault)
+    harness = build_test_app(upstream=fake_upstream)
     body = json.dumps(
         {
             "model": "gpt-4o-mini",
@@ -911,15 +775,15 @@ async def test_chat_completions_stream_cleans_up_if_disconnected_before_first_ch
         "raw_path": b"/v1/chat/completions",
         "query_string": b"",
         "headers": [
-            (b"authorization", f"Bearer {vkey.raw}".encode()),
+            (b"authorization", f"Bearer {harness.virtual_key.raw}".encode()),
             (b"content-type", b"application/json"),
         ],
     }
 
-    async with app.router.lifespan_context(app):
-        await app(scope, receive, send)
+    async with harness.app.router.lifespan_context(harness.app):
+        await harness.app(scope, receive, send)
 
-    assert vault.active_keys == []
+    assert harness.vault.active_keys == []
     assert fake_upstream.stream_closed_count == 1
 
 
@@ -934,30 +798,21 @@ def test_chat_completions_overhead_header_includes_vault_read_for_both_modes(
 
     vault = SlowGetVault()
     upstream = (
-        FakeUpstream(stream_lines=[_sse_data_line("Halo <IV_NIK_1>"), "data: [DONE]"])
+        FakeUpstream(stream_lines=[sse_data_line("Halo <IV_NIK_1>"), "data: [DONE]"])
         if is_streaming
         else FakeUpstream(
             response=UpstreamResponse(
                 status_code=200,
-                payload={
-                    **_sample_completion(),
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {"role": "assistant", "content": "Halo <IV_NIK_1>"},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                },
+                payload=sample_completion("Halo <IV_NIK_1>"),
             )
         )
     )
-    app, vkey, _, _ = _build_proxy_app(upstream=upstream, vault=vault)
+    harness = build_test_app(upstream=upstream, vault=vault)
 
-    with TestClient(app) as client:
+    with TestClient(harness.app) as client:
         response = client.post(
             "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {vkey.raw}"},
+            headers=harness.auth_headers,
             json={
                 "model": "gpt-4o-mini",
                 "stream": is_streaming,

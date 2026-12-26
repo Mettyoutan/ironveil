@@ -9,10 +9,8 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
 import uuid
-from collections.abc import AsyncIterator, Mapping
-from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
 
 import asyncpg
@@ -22,18 +20,8 @@ from fastapi.testclient import TestClient
 from openai import OpenAI
 from pydantic import SecretStr
 
-from ironveil.app import create_app
-from ironveil.config import Settings
-from ironveil.privacy import DefaultPrivacyEngine
-from ironveil.upstream import UpstreamResponse, UpstreamStream
-from ironveil.vault import vault_key
-
-SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
-
-from create_tenant import create_tenant  # noqa: E402
-from demo_cs_bank import (  # noqa: E402
+from create_tenant import create_tenant
+from demo_cs_bank import (
     SYNTHETIC_HARD_NEGATIVE_ORDER_ID,
     SYNTHETIC_NIK_FEMALE,
     SYNTHETIC_NIK_MALE,
@@ -43,6 +31,10 @@ from demo_cs_bank import (  # noqa: E402
     SYNTHETIC_SECRET,
     run_demo,
 )
+from ironveil.app import create_app
+from ironveil.config import Settings
+from ironveil.vault import vault_key
+from tests.integration.harness import SHARED_PRIVACY_ENGINE, EchoUpstream
 
 SYNTHETIC_NIK = SYNTHETIC_NIK_MALE
 SYNTHETIC_PHONE = SYNTHETIC_PHONE_LOCAL
@@ -53,79 +45,20 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-class _EchoUpstream:
-    """Deterministic OpenAI-compatible upstream that observes live Redis vault keys in-flight."""
+def _make_live_echo_upstream(redis_url: str) -> tuple[EchoUpstream, list[list[str]]]:
+    """Build an EchoUpstream that snapshots active live Redis vault keys on each Request."""
+    observed_vault_keys: list[list[str]] = []
 
-    def __init__(self, redis_url: str) -> None:
-        self._redis_url = redis_url
-        self.observed_vault_keys_in_flight: list[list[str]] = []
-
-    async def _snapshot_active_vault_keys(self) -> None:
-        client = redis.from_url(self._redis_url, decode_responses=True)
+    async def _snapshot_active_vault_keys(_payload: Mapping[str, Any]) -> None:
+        client = redis.from_url(redis_url, decode_responses=True)
         try:
             raw_keys = await client.keys("iv:vault:*")
             keys = [k.decode("utf-8") if isinstance(k, bytes) else str(k) for k in raw_keys]
-            self.observed_vault_keys_in_flight.append(keys)
+            observed_vault_keys.append(keys)
         finally:
             await client.aclose()
 
-    async def chat_completions(self, payload: Mapping[str, Any]) -> UpstreamResponse:
-        await self._snapshot_active_vault_keys()
-        last_user = str(payload["messages"][-1]["content"])
-        return UpstreamResponse(
-            status_code=200,
-            payload={
-                "id": "chatcmpl-live-nonstream",
-                "object": "chat.completion",
-                "created": 1735128000,
-                "model": str(payload.get("model", "gpt-4o-mini")),
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": f"Echo: {last_user}"},
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {"prompt_tokens": 15, "completion_tokens": 10, "total_tokens": 25},
-            },
-        )
-
-    async def stream_chat_completions(
-        self,
-        payload: Mapping[str, Any],
-    ) -> UpstreamStream | UpstreamResponse:
-        await self._snapshot_active_vault_keys()
-        model = str(payload.get("model", "gpt-4o-mini"))
-        last_user = str(payload["messages"][-1]["content"])
-        echo_text = f"Stream Echo: {last_user}"
-        pieces = [echo_text[i : i + 5] for i in range(0, len(echo_text), 5)]
-
-        async def _lines() -> AsyncIterator[str]:
-            for idx, piece in enumerate(pieces):
-                chunk = {
-                    "id": "chatcmpl-live-stream",
-                    "object": "chat.completion.chunk",
-                    "created": 1735128000,
-                    "model": model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"role": "assistant", "content": piece}
-                            if idx == 0
-                            else {"content": piece},
-                            "finish_reason": None,
-                        }
-                    ],
-                }
-                yield f"data: {json.dumps(chunk)}"
-                yield ""
-            yield "data: [DONE]"
-            yield ""
-
-        return UpstreamStream(status_code=200, lines=_lines())
-
-    async def aclose(self) -> None:
-        return None
+    return EchoUpstream(on_request=_snapshot_active_vault_keys), observed_vault_keys
 
 
 def _live_settings() -> Settings:
@@ -143,10 +76,11 @@ def _live_settings() -> Settings:
 
 async def test_live_readiness_and_ram_only_redis_config() -> None:
     cfg = _live_settings()
+    upstream, _ = _make_live_echo_upstream(cfg.redis_url)
     app = create_app(
         settings=cfg,
-        upstream_client=_EchoUpstream(cfg.redis_url),
-        privacy_engine=DefaultPrivacyEngine(),
+        upstream_client=upstream,
+        privacy_engine=SHARED_PRIVACY_ENGINE,
     )
 
     with TestClient(app) as client:
@@ -208,11 +142,11 @@ async def test_live_tenant_provisioning_audit_immutability_and_redis_vault_clean
         prefix="Live Infra Smoke",
     )
 
-    upstream = _EchoUpstream(cfg.redis_url)
+    upstream, observed_vault_keys = _make_live_echo_upstream(cfg.redis_url)
     app = create_app(
         settings=cfg,
         upstream_client=upstream,
-        privacy_engine=DefaultPrivacyEngine(),
+        privacy_engine=SHARED_PRIVACY_ENGINE,
     )
 
     with TestClient(app) as client:
@@ -267,9 +201,9 @@ async def test_live_tenant_provisioning_audit_immutability_and_redis_vault_clean
         assert "<IV_" not in stream_body
 
     # 3. Verify live Redis Ephemeral Vault keys existed in-flight and were deleted immediately
-    assert len(upstream.observed_vault_keys_in_flight) == 2
-    assert vault_key(non_stream_req_id) in upstream.observed_vault_keys_in_flight[0]
-    assert vault_key(stream_req_id) in upstream.observed_vault_keys_in_flight[1]
+    assert len(observed_vault_keys) == 2
+    assert vault_key(non_stream_req_id) in observed_vault_keys[0]
+    assert vault_key(stream_req_id) in observed_vault_keys[1]
 
     redis_client = redis.from_url(cfg.redis_url, decode_responses=True)
     try:
@@ -336,11 +270,11 @@ async def test_live_openai_sdk_cs_bank_demo_end_to_end(
         prefix="Live CS Bank Demo",
     )
 
-    upstream = _EchoUpstream(cfg.redis_url)
+    upstream, observed_vault_keys = _make_live_echo_upstream(cfg.redis_url)
     app = create_app(
         settings=cfg,
         upstream_client=upstream,
-        privacy_engine=DefaultPrivacyEngine(),
+        privacy_engine=SHARED_PRIVACY_ENGINE,
     )
 
     with TestClient(app, base_url="http://ironveil.test") as http_client:
@@ -374,11 +308,11 @@ async def test_live_openai_sdk_cs_bank_demo_end_to_end(
     assert "<REDACTED_SECRET_1>" in secret_redaction.content
 
     # All 3 demo requests must have used live Redis vault in-flight and cleaned up afterward
-    assert len(upstream.observed_vault_keys_in_flight) == 3
+    assert len(observed_vault_keys) == 3
     redis_client = redis.from_url(cfg.redis_url, decode_responses=True)
     try:
         for idx, res in enumerate(results):
-            assert vault_key(res.request_id) in upstream.observed_vault_keys_in_flight[idx]
+            assert vault_key(res.request_id) in observed_vault_keys[idx]
             assert await redis_client.exists(vault_key(res.request_id)) == 0
     finally:
         await redis_client.aclose()
