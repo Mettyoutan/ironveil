@@ -7,6 +7,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Literal, Protocol
 from uuid import UUID
 
@@ -44,10 +45,32 @@ class AuditRecord:
     estimated_cost_usd: Decimal | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "entity_counts", dict(self.entity_counts))
-        object.__setattr__(self, "secrets_redacted", max(0, self.secrets_redacted))
-        object.__setattr__(self, "proxy_overhead_ms", max(0, self.proxy_overhead_ms))
-        object.__setattr__(self, "total_latency_ms", max(0, self.total_latency_ms))
+        counts: dict[str, int] = {}
+        for entity_type, count in self.entity_counts.items():
+            if count < 0:
+                raise ValueError(f"entity_counts[{entity_type!r}] must be non-negative")
+            counts[entity_type] = count
+        if self.secrets_redacted < 0:
+            raise ValueError("secrets_redacted must be non-negative")
+        if self.proxy_overhead_ms < 0:
+            raise ValueError("proxy_overhead_ms must be non-negative")
+        if self.total_latency_ms < 0:
+            raise ValueError("total_latency_ms must be non-negative")
+        object.__setattr__(self, "entity_counts", MappingProxyType(counts))
+
+
+def normalize_model_name(raw_model: object) -> str:
+    """Return a non-empty model identifier for Audit Records."""
+    return raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else "unknown"
+
+
+def resolve_success_outcome(
+    *,
+    total_entities_masked: int,
+    secrets_redacted: int,
+) -> AuditOutcome:
+    """Resolve the terminal AuditOutcome for a successful Request."""
+    return "masked" if (total_entities_masked > 0 or secrets_redacted > 0) else "allowed"
 
 
 class AuditLogger(Protocol):

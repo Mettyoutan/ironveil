@@ -23,6 +23,8 @@ from ironveil.audit import (
     AuditRecord,
     PostgresAuditLogger,
     emit_audit_record,
+    normalize_model_name,
+    resolve_success_outcome,
 )
 from ironveil.auth import PostgresTenantRepository, TenantAuthenticator, TenantRepository
 from ironveil.config import Settings, get_settings
@@ -326,10 +328,7 @@ def create_app(
                 headers=privacy_headers,
             )
 
-        raw_model = payload.get("model")
-        requested_model = (
-            raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else "unknown"
-        )
+        requested_model = normalize_model_name(payload.get("model"))
         routed_model = requested_model
         request_uuid = uuid.UUID(request_id)
         started_at: float = request.state.started_at
@@ -342,7 +341,7 @@ def create_app(
         ) -> None:
             total_latency_ms = max(0, int((time.perf_counter() - started_at) * 1000))
             overhead_ms = (
-                request.state.overhead_ms
+                max(0, request.state.overhead_ms)
                 if request.state.overhead_ms is not None
                 else total_latency_ms
             )
@@ -409,10 +408,9 @@ def create_app(
             entities_masked=mask_result.total_entities_masked,
             secrets_redacted=mask_result.secrets_redacted,
         )
-        default_success_outcome: AuditOutcome = (
-            "masked"
-            if (mask_result.total_entities_masked > 0 or mask_result.secrets_redacted > 0)
-            else "allowed"
+        default_success_outcome = resolve_success_outcome(
+            total_entities_masked=mask_result.total_entities_masked,
+            secrets_redacted=mask_result.secrets_redacted,
         )
 
         vault: EphemeralVault = app.state.ephemeral_vault
@@ -433,29 +431,24 @@ def create_app(
                     type(exc).__name__,
                 )
 
-        async def _put_vault_or_fail_closed() -> None:
+        async def _vault_op[T](op: Awaitable[T], action: str) -> T:
             try:
-                await vault.put(
-                    request_id,
-                    mask_result.mapping,
-                    ttl_seconds=cfg.vault_ttl_seconds,
-                )
+                return await op
             except VaultError:
                 raise
             except Exception as exc:
-                raise VaultError(f"Unexpected vault write error: {type(exc).__name__}") from exc
-
-        async def _get_vault_or_fail_closed() -> dict[str, str]:
-            try:
-                return await vault.get(request_id)
-            except VaultError:
-                raise
-            except Exception as exc:
-                raise VaultError(f"Unexpected vault read error: {type(exc).__name__}") from exc
+                raise VaultError(f"Unexpected vault {action} error: {type(exc).__name__}") from exc
 
         try:
             if vault_used:
-                await _put_vault_or_fail_closed()
+                await _vault_op(
+                    vault.put(
+                        request_id,
+                        mask_result.mapping,
+                        ttl_seconds=cfg.vault_ttl_seconds,
+                    ),
+                    "write",
+                )
 
             request.state.overhead_ms = max(0, int((time.perf_counter() - started_at) * 1000))
 
@@ -471,7 +464,9 @@ def create_app(
 
                 try:
                     vault_get_started = time.perf_counter()
-                    stored_mapping = await _get_vault_or_fail_closed() if vault_used else {}
+                    stored_mapping = (
+                        await _vault_op(vault.get(request_id), "read") if vault_used else {}
+                    )
                     if vault_used:
                         request.state.overhead_ms += int(
                             (time.perf_counter() - vault_get_started) * 1000
@@ -521,7 +516,7 @@ def create_app(
             upstream_response = await upstream.chat_completions(sanitized_payload)
 
             if vault_used:
-                stored_mapping = await _get_vault_or_fail_closed()
+                stored_mapping = await _vault_op(vault.get(request_id), "read")
                 response_payload = rehydrate_chat_completion(
                     upstream_response.payload,
                     stored_mapping,

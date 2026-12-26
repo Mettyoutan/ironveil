@@ -107,3 +107,19 @@ async def test_emit_audit_record_swallows_persistence_error_and_logs_structured_
     assert str(record.tenant_id) in message
     assert "outcome=masked" in message
     assert "RuntimeError" in message
+
+
+def test_audit_record_enforces_immutable_entity_counts_and_non_negative_metrics() -> None:
+    record = _sample_record()
+
+    with pytest.raises(TypeError):
+        record.entity_counts["NIK"] = 99  # type: ignore[index]
+
+    with pytest.raises(ValueError, match="secrets_redacted"):
+        _sample_record(secrets_redacted=-1)
+
+    with pytest.raises(ValueError, match="proxy_overhead_ms"):
+        _sample_record(proxy_overhead_ms=-1)
+
+    with pytest.raises(ValueError, match="entity_counts"):
+        _sample_record(entity_counts={"NIK": -2})

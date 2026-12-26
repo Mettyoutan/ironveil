@@ -8,7 +8,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import asdict
+from dataclasses import fields
 from typing import Any
 
 import pytest
@@ -98,10 +98,25 @@ def _build_app(
 
 
 def _serialize_record(record: AuditRecord) -> str:
-    return json.dumps(asdict(record), default=str)
+    data: dict[str, Any] = {}
+    for field_info in fields(record):
+        value = getattr(record, field_info.name)
+        data[field_info.name] = dict(value) if field_info.name == "entity_counts" else value
+    return json.dumps(data, default=str)
 
 
-def test_fail_closed_on_privacy_engine_timeout_emits_audit_and_blocks_egress() -> None:
+def _make_upstream(content: str, *, is_streaming: bool) -> FakeUpstream:
+    if is_streaming:
+        return FakeUpstream(stream_lines=[_sse_data_line(content), "data: [DONE]"])
+    return FakeUpstream(
+        response=UpstreamResponse(status_code=200, payload=_sample_completion(content))
+    )
+
+
+@pytest.mark.parametrize("is_streaming", [False, True])
+def test_fail_closed_on_privacy_engine_timeout_emits_audit_and_blocks_egress(
+    is_streaming: bool,
+) -> None:
     class SlowPrivacyEngine:
         def mask_messages(
             self,
@@ -125,7 +140,7 @@ def test_fail_closed_on_privacy_engine_timeout_emits_audit_and_blocks_egress() -
             headers={"Authorization": f"Bearer {vkey.raw}"},
             json={
                 "model": "gpt-4o-mini",
-                "stream": False,
+                "stream": is_streaming,
                 "messages": [{"role": "user", "content": f"NIK saya {_SYNTHETIC_NIK}"}],
             },
         )
@@ -140,14 +155,17 @@ def test_fail_closed_on_privacy_engine_timeout_emits_audit_and_blocks_egress() -
     assert record.tenant_id == tenant.id
     assert record.requested_model == "gpt-4o-mini"
     assert record.routed_model == "gpt-4o-mini"
-    assert record.is_streaming is False
+    assert record.is_streaming is is_streaming
     assert record.outcome == "fail_closed"
     assert record.entity_counts == {}
     assert record.secrets_redacted == 0
     assert _SYNTHETIC_NIK not in _serialize_record(record)
 
 
-def test_fail_closed_on_privacy_engine_crash_emits_audit_and_blocks_egress() -> None:
+@pytest.mark.parametrize("is_streaming", [False, True])
+def test_fail_closed_on_privacy_engine_crash_emits_audit_and_blocks_egress(
+    is_streaming: bool,
+) -> None:
     class CrashingPrivacyEngine:
         def mask_messages(
             self,
@@ -169,6 +187,7 @@ def test_fail_closed_on_privacy_engine_crash_emits_audit_and_blocks_egress() -> 
             headers={"Authorization": f"Bearer {vkey.raw}"},
             json={
                 "model": "gpt-4o-mini",
+                "stream": is_streaming,
                 "messages": [{"role": "user", "content": f"NIK saya {_SYNTHETIC_NIK}"}],
             },
         )
@@ -178,6 +197,7 @@ def test_fail_closed_on_privacy_engine_crash_emits_audit_and_blocks_egress() -> 
     assert upstream.received_payloads == []
     assert len(audit.records) == 1
     assert audit.records[0].outcome == "fail_closed"
+    assert audit.records[0].is_streaming is is_streaming
     assert audit.records[0].tenant_id == tenant.id
 
 
@@ -426,21 +446,7 @@ def test_transient_audit_failure_does_not_fail_protected_response(
         async def record(self, event: AuditRecord) -> None:
             raise RuntimeError("transient postgres write failure")
 
-    upstream = (
-        FakeUpstream(
-            stream_lines=[
-                _sse_data_line("Tercatat <IV_NIK_1>"),
-                "data: [DONE]",
-            ]
-        )
-        if is_streaming
-        else FakeUpstream(
-            response=UpstreamResponse(
-                status_code=200,
-                payload=_sample_completion("Tercatat <IV_NIK_1>"),
-            )
-        )
-    )
+    upstream = _make_upstream("Tercatat <IV_NIK_1>", is_streaming=is_streaming)
     app, tenant, vkey, _, _ = _build_app(
         upstream=upstream,
         audit_logger=FailingAuditLogger(),
@@ -491,21 +497,7 @@ def test_fail_closed_on_vault_read_failure_emits_fail_closed_audit(
             return None
 
     audit = InMemoryAuditLogger()
-    upstream = (
-        FakeUpstream(
-            stream_lines=[
-                _sse_data_line("Halo <IV_NIK_1>"),
-                "data: [DONE]",
-            ]
-        )
-        if is_streaming
-        else FakeUpstream(
-            response=UpstreamResponse(
-                status_code=200,
-                payload=_sample_completion("Halo <IV_NIK_1>"),
-            )
-        )
-    )
+    upstream = _make_upstream("Halo <IV_NIK_1>", is_streaming=is_streaming)
     app, tenant, vkey, _, _ = _build_app(
         upstream=upstream,
         vault=FailingGetVault(),

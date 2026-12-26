@@ -7,6 +7,8 @@ from ironveil.audit.logger import (
     InMemoryAuditLogger,
     PostgresAuditLogger,
     emit_audit_record,
+    normalize_model_name,
+    resolve_success_outcome,
 )
 
 __all__ = [
@@ -16,4 +18,6 @@ __all__ = [
     "InMemoryAuditLogger",
     "PostgresAuditLogger",
     "emit_audit_record",
+    "normalize_model_name",
+    "resolve_success_outcome",
 ]
