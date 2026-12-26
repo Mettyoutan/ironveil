@@ -5,14 +5,17 @@ from __future__ import annotations
 import copy
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from ironveil.privacy.deterministic import (
     SECRET_ENTITY_TYPE,
+    DetectedSpan,
     DeterministicIndonesianDetector,
     resolve_overlaps,
 )
+from ironveil.privacy.ner_onnx import NeuralNerDetector
 from ironveil.privacy.secrets import SecretDetector
 
 _PLACEHOLDER_PATTERN = re.compile(r"<IV_[A-Z0-9_]+_\d+>", re.IGNORECASE)
@@ -63,6 +66,10 @@ class PrivacyEngine(Protocol):
         """Mask Personal Data across all roles in messages[] and return a MaskResult."""
         ...
 
+    def is_ready(self) -> bool:
+        """Return True when the PrivacyEngine and its configured detectors are ready."""
+        ...
+
 
 def _transform_message_content(
     message: dict[str, Any],
@@ -79,15 +86,47 @@ def _transform_message_content(
 
 
 class DefaultPrivacyEngine:
-    """Layer 1 deterministic PrivacyEngine for Personal Data Masking and Secret Redaction."""
+    """PrivacyEngine combining Layer 1 deterministic/Secret and optional Layer 2 Neural NER."""
 
     def __init__(
         self,
         detector: DeterministicIndonesianDetector | None = None,
         secret_detector: SecretDetector | None = None,
+        neural_detector: NeuralNerDetector | None = None,
     ) -> None:
         self._detector = detector or DeterministicIndonesianDetector()
         self._secret_detector = secret_detector or SecretDetector()
+        self._neural_detector = neural_detector
+
+    def is_ready(self) -> bool:
+        """Return True when Layer 1 and any configured Layer 2 Neural NER detector are ready."""
+        if self._neural_detector is None:
+            return True
+        try:
+            return bool(self._neural_detector.is_ready())
+        except Exception:
+            return False
+
+    def _detect_layer1(self, text: str) -> list[DetectedSpan]:
+        if not text:
+            return []
+        return [*self._detector.detect(text), *self._secret_detector.detect(text)]
+
+    def _detect_neural(self, text: str) -> list[DetectedSpan]:
+        if self._neural_detector is None or not text:
+            return []
+        try:
+            raw_spans = self._neural_detector.detect(text)
+        except PrivacyEngineUnavailableError:
+            raise
+        except Exception as exc:
+            raise PrivacyEngineUnavailableError(
+                f"Layer 2 Neural NER detection failed: {type(exc).__name__}"
+            ) from exc
+        return [
+            span if span.source == "neural_ner" else replace(span, source="neural_ner")
+            for span in raw_spans
+        ]
 
     def mask_messages(
         self,
@@ -104,48 +143,65 @@ class DefaultPrivacyEngine:
         total_masked = 0
         secrets_redacted = 0
 
-        def sanitize_text(text: str) -> str:
+        def _detect_all(text: str, executor: ThreadPoolExecutor | None) -> list[DetectedSpan]:
+            if not text:
+                return []
+            if executor is None:
+                return self._detect_layer1(text)
+            layer1_future = executor.submit(self._detect_layer1, text)
+            layer2_future = executor.submit(self._detect_neural, text)
+            return [*layer1_future.result(), *layer2_future.result()]
+
+        def _run_masking(executor: ThreadPoolExecutor | None) -> None:
             nonlocal total_masked, secrets_redacted
-            personal_data_spans = self._detector.detect(text)
-            secret_spans = self._secret_detector.detect(text)
-            if not personal_data_spans and not secret_spans:
-                return text
 
-            spans = resolve_overlaps([*personal_data_spans, *secret_spans])
+            def sanitize_text(text: str) -> str:
+                nonlocal total_masked, secrets_redacted
+                all_spans = _detect_all(text, executor)
+                if not all_spans:
+                    return text
 
-            parts: list[str] = []
-            cursor = 0
-            for span in spans:
-                parts.append(text[cursor : span.start])
-                if span.entity_type == SECRET_ENTITY_TYPE:
-                    marker = secret_to_marker.get(span.text)
-                    if marker is None:
-                        next_secret_idx = len(secret_to_marker) + 1
-                        marker = f"<REDACTED_SECRET_{next_secret_idx}>"
-                        secret_to_marker[span.text] = marker
-                    secrets_redacted += 1
-                    parts.append(marker)
-                else:
-                    key = (span.entity_type, span.text)
-                    placeholder = value_to_placeholder.get(key)
-                    if placeholder is None:
-                        next_index = type_indices.get(span.entity_type, 0) + 1
-                        type_indices[span.entity_type] = next_index
-                        placeholder = f"<IV_{span.entity_type}_{next_index}>"
-                        value_to_placeholder[key] = placeholder
-                        placeholder_to_value[placeholder] = span.text
+                spans = resolve_overlaps(all_spans)
 
-                    entity_counts[span.entity_type] = entity_counts.get(span.entity_type, 0) + 1
-                    total_masked += 1
-                    parts.append(placeholder)
-                cursor = span.end
+                parts: list[str] = []
+                cursor = 0
+                for span in spans:
+                    parts.append(text[cursor : span.start])
+                    if span.entity_type == SECRET_ENTITY_TYPE:
+                        marker = secret_to_marker.get(span.text)
+                        if marker is None:
+                            next_secret_idx = len(secret_to_marker) + 1
+                            marker = f"<REDACTED_SECRET_{next_secret_idx}>"
+                            secret_to_marker[span.text] = marker
+                        secrets_redacted += 1
+                        parts.append(marker)
+                    else:
+                        key = (span.entity_type, span.text)
+                        placeholder = value_to_placeholder.get(key)
+                        if placeholder is None:
+                            next_index = type_indices.get(span.entity_type, 0) + 1
+                            type_indices[span.entity_type] = next_index
+                            placeholder = f"<IV_{span.entity_type}_{next_index}>"
+                            value_to_placeholder[key] = placeholder
+                            placeholder_to_value[placeholder] = span.text
 
-            parts.append(text[cursor:])
-            return "".join(parts)
+                        entity_counts[span.entity_type] = entity_counts.get(span.entity_type, 0) + 1
+                        total_masked += 1
+                        parts.append(placeholder)
+                    cursor = span.end
 
-        for message in masked_messages:
-            if isinstance(message, dict):
-                _transform_message_content(message, sanitize_text)
+                parts.append(text[cursor:])
+                return "".join(parts)
+
+            for message in masked_messages:
+                if isinstance(message, dict):
+                    _transform_message_content(message, sanitize_text)
+
+        if self._neural_detector is not None:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                _run_masking(executor)
+        else:
+            _run_masking(None)
 
         if strict_block_secrets and secrets_redacted > 0:
             raise SecretBlockedError(

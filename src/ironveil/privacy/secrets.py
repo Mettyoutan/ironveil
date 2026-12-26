@@ -173,6 +173,7 @@ class SecretDetector:
                         end=end,
                         score=spec.score,
                         text=text[start:end],
+                        source="secret",
                     )
                 )
 
@@ -193,6 +194,7 @@ class SecretDetector:
                         end=match.end(),
                         score=0.85,
                         text=token,
+                        source="secret",
                     )
                 )
 

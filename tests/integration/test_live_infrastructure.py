@@ -155,7 +155,7 @@ async def test_live_readiness_and_ram_only_redis_config() -> None:
     assert resp.status_code == 200
     assert resp.json() == {
         "status": "ready",
-        "checks": {"postgres": "ok", "redis": "ok"},
+        "checks": {"postgres": "ok", "redis": "ok", "privacy_engine": "ok"},
     }
 
     redis_client = redis.from_url(cfg.redis_url, decode_responses=True)

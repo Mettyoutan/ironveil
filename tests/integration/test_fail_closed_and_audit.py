@@ -118,6 +118,9 @@ def test_fail_closed_on_privacy_engine_timeout_emits_audit_and_blocks_egress(
     is_streaming: bool,
 ) -> None:
     class SlowPrivacyEngine:
+        def is_ready(self) -> bool:
+            return True
+
         def mask_messages(
             self,
             messages: list[dict[str, Any]],
@@ -167,6 +170,9 @@ def test_fail_closed_on_privacy_engine_crash_emits_audit_and_blocks_egress(
     is_streaming: bool,
 ) -> None:
     class CrashingPrivacyEngine:
+        def is_ready(self) -> bool:
+            return True
+
         def mask_messages(
             self,
             messages: list[dict[str, Any]],

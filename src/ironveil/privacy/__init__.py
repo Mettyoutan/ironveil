@@ -4,6 +4,7 @@ from ironveil.privacy.deterministic import (
     KEMENDAGRI_PROVINCE_CODES,
     DetectedSpan,
     DeterministicIndonesianDetector,
+    SpanSource,
     is_valid_kemendagri_nik,
     is_valid_luhn,
     resolve_overlaps,
@@ -17,18 +18,22 @@ from ironveil.privacy.engine import (
     rehydrate_chat_completion,
     rehydrate_text,
 )
+from ironveil.privacy.ner_onnx import FakeNeuralNerDetector, NeuralNerDetector
 from ironveil.privacy.secrets import SecretDetector, shannon_entropy
 
 __all__ = [
     "DefaultPrivacyEngine",
     "DetectedSpan",
     "DeterministicIndonesianDetector",
+    "FakeNeuralNerDetector",
     "KEMENDAGRI_PROVINCE_CODES",
     "MaskResult",
+    "NeuralNerDetector",
     "PrivacyEngine",
     "PrivacyEngineUnavailableError",
     "SecretBlockedError",
     "SecretDetector",
+    "SpanSource",
     "is_valid_kemendagri_nik",
     "is_valid_luhn",
     "rehydrate_chat_completion",

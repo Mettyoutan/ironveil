@@ -125,8 +125,18 @@ def create_app(
         redis_client: redis.Redis | None = None
         created_upstream: UpstreamClient | None = None
 
+        active_privacy_engine = (
+            privacy_engine if privacy_engine is not None else DefaultPrivacyEngine()
+        )
+        instance.state.privacy_engine = active_privacy_engine
+
+        async def check_privacy_engine() -> bool:
+            return await asyncio.to_thread(active_privacy_engine.is_ready)
+
         if readiness_checks is not None:
-            instance.state.readiness_checks = readiness_checks
+            checks = dict(readiness_checks)
+            checks.setdefault("privacy_engine", check_privacy_engine)
+            instance.state.readiness_checks = checks
         else:
             redis_client = redis.from_url(cfg.redis_url, decode_responses=True)
             try:
@@ -156,6 +166,7 @@ def create_app(
             instance.state.readiness_checks = {
                 "postgres": check_postgres,
                 "redis": check_redis,
+                "privacy_engine": check_privacy_engine,
             }
 
         repo = (
@@ -169,9 +180,6 @@ def create_app(
             ephemeral_vault
             if ephemeral_vault is not None
             else RedisVault(redis_client, default_ttl_seconds=cfg.vault_ttl_seconds)
-        )
-        instance.state.privacy_engine = (
-            privacy_engine if privacy_engine is not None else DefaultPrivacyEngine()
         )
         instance.state.audit_logger = (
             audit_logger if audit_logger is not None else PostgresAuditLogger(pg_pool)

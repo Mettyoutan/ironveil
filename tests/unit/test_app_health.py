@@ -38,7 +38,7 @@ def test_ready_returns_200_when_all_dependencies_ok() -> None:
     assert response.status_code == 200
     assert response.json() == {
         "status": "ready",
-        "checks": {"postgres": "ok", "redis": "ok"},
+        "checks": {"postgres": "ok", "redis": "ok", "privacy_engine": "ok"},
     }
 
 
@@ -67,5 +67,6 @@ def test_ready_returns_503_when_dependency_fails_or_times_out() -> None:
             "postgres": "unavailable",
             "redis": "unavailable",
             "extra": "ok",
+            "privacy_engine": "ok",
         },
     }

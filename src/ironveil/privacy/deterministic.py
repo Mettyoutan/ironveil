@@ -6,7 +6,7 @@ import re
 import string
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import spacy
 from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer, RecognizerRegistry
@@ -100,15 +100,19 @@ _ENTITY_PRIORITY: dict[str, int] = {
 }
 
 
+SpanSource = Literal["secret", "deterministic", "neural_ner"]
+
+
 @dataclass(frozen=True)
 class DetectedSpan:
-    """Normalized Personal Data span returned by deterministic detection."""
+    """Normalized Sensitive Entity span returned by Layer 1 or Layer 2 detection."""
 
     entity_type: str
     start: int
     end: int
     score: float
     text: str
+    source: SpanSource = "deterministic"
 
 
 def is_valid_kemendagri_nik(candidate: str) -> bool:
@@ -402,13 +406,21 @@ def _is_suppressed_by_negative_context(text: str, start: int, entity_type: str) 
 
 SECRET_ENTITY_TYPE = "SECRET"
 
+_SOURCE_PRIORITY: dict[SpanSource, int] = {
+    "secret": 0,
+    "deterministic": 1,
+    "neural_ner": 2,
+}
+
 
 def resolve_overlaps(spans: list[DetectedSpan]) -> list[DetectedSpan]:
-    """Resolve overlapping spans deterministically (Secret > higher score > longer > priority)."""
+    """Resolve overlapping spans (Secret > Deterministic > Neural NER, then score/len/priority)."""
     ordered = sorted(
         spans,
         key=lambda s: (
-            0 if s.entity_type == SECRET_ENTITY_TYPE else 1,
+            0
+            if s.entity_type == SECRET_ENTITY_TYPE or s.source == "secret"
+            else _SOURCE_PRIORITY.get(s.source, 1),
             -s.score,
             -(s.end - s.start),
             -_ENTITY_PRIORITY.get(s.entity_type, 0),
