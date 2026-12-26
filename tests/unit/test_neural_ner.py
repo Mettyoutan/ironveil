@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import threading
 
 import pytest
@@ -209,3 +210,33 @@ def test_privacy_engine_readiness_delegates_to_neural_detector() -> None:
         ).is_ready()
         is False
     )
+
+
+def test_privacy_engine_readiness_logs_warning_when_neural_probe_raises(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class BrokenReadyNeuralDetector(FakeNeuralNerDetector):
+        def is_ready(self) -> bool:
+            raise RuntimeError("onnx session probe failed")
+
+    engine = DefaultPrivacyEngine(
+        detector=DeterministicIndonesianDetector(),
+        neural_detector=BrokenReadyNeuralDetector(),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="ironveil.privacy"):
+        assert engine.is_ready() is False
+
+    assert len(caplog.records) == 1
+    assert "privacy_engine_readiness_check_failed" in caplog.records[0].getMessage()
+    assert "RuntimeError" in caplog.records[0].getMessage()
+
+
+def test_unready_neural_detector_fails_closed_in_mask_messages() -> None:
+    engine = DefaultPrivacyEngine(
+        detector=DeterministicIndonesianDetector(),
+        neural_detector=FakeNeuralNerDetector(ready=False),
+    )
+
+    with pytest.raises(PrivacyEngineUnavailableError):
+        engine.mask_messages([{"role": "user", "content": "Halo Budi Santoso."}])

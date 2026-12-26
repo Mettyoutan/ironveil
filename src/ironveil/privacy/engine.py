@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import re
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,8 @@ from ironveil.privacy.deterministic import (
 )
 from ironveil.privacy.ner_onnx import NeuralNerDetector
 from ironveil.privacy.secrets import SecretDetector
+
+logger = logging.getLogger("ironveil.privacy")
 
 _PLACEHOLDER_PATTERN = re.compile(r"<IV_[A-Z0-9_]+_\d+>", re.IGNORECASE)
 SECRET_BLOCKED_MESSAGE = (
@@ -104,7 +107,11 @@ class DefaultPrivacyEngine:
             return True
         try:
             return bool(self._neural_detector.is_ready())
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "privacy_engine_readiness_check_failed error=%s",
+                type(exc).__name__,
+            )
             return False
 
     def _detect_layer1(self, text: str) -> list[DetectedSpan]:
@@ -134,6 +141,9 @@ class DefaultPrivacyEngine:
         *,
         strict_block_secrets: bool = False,
     ) -> MaskResult:
+        if self._neural_detector is not None and not self.is_ready():
+            raise PrivacyEngineUnavailableError("Layer 2 Neural NER detector is not ready.")
+
         masked_messages = copy.deepcopy(messages)
         value_to_placeholder: dict[tuple[str, str], str] = {}
         placeholder_to_value: dict[str, str] = {}

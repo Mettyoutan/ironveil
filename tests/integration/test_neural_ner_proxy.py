@@ -344,3 +344,28 @@ def test_fail_closed_503_when_neural_ner_exceeds_timeout(is_streaming: bool) -> 
     assert record.is_streaming is is_streaming
     assert record.outcome == "fail_closed"
     assert _SYNTHETIC_ADDRESS not in _serialize_record(record)
+
+
+def test_fail_closed_503_when_neural_ner_is_not_ready() -> None:
+    app, tenant, vkey, fake_upstream, vault, audit = _build_app(
+        neural_detector=FakeNeuralNerDetector(ready=False),
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": f"Nama saya {_SYNTHETIC_PERSON}."}],
+            },
+        )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "privacy_engine_unavailable"
+    assert fake_upstream.received_payloads == []
+    assert vault.active_keys == []
+    assert len(audit.records) == 1
+    assert audit.records[0].tenant_id == tenant.id
+    assert audit.records[0].outcome == "fail_closed"
+    assert _SYNTHETIC_PERSON not in _serialize_record(audit.records[0])
