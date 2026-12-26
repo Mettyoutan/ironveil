@@ -166,6 +166,9 @@ def test_markdown_and_json_report_formatting() -> None:
     md = format_markdown_report([report])
     assert "layer1" in md
     assert "NIK" in md
+    assert "Macro P" in md
+    assert "Macro R" in md
+    assert "Macro F1" in md
     assert "p50" in md.lower()
     assert "p95" in md.lower()
     assert "FPR" in md

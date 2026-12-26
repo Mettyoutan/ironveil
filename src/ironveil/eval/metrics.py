@@ -267,15 +267,16 @@ def format_markdown_report(reports: Sequence[BenchmarkReport]) -> str:
         "",
         "## Overall Summary",
         "",
-        "| Mode | Samples | Micro P | Micro R | Micro F1 | Macro F1 | "
+        "| Mode | Samples | Micro P | Micro R | Micro F1 | Macro P | Macro R | Macro F1 | "
         "Hard-Neg FPR | p50 (ms) | p95 (ms) |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for report in reports:
         lines.append(
             f"| `{report.mode}` | {report.total_samples} | "
             f"{report.micro.precision:.4f} | {report.micro.recall:.4f} | "
-            f"{report.micro.f1:.4f} | {report.macro.f1:.4f} | "
+            f"{report.micro.f1:.4f} | {report.macro.precision:.4f} | "
+            f"{report.macro.recall:.4f} | {report.macro.f1:.4f} | "
             f"{report.hard_negative_fpr:.4f} "
             f"({report.hard_negative_false_positives}/{report.hard_negative_samples}) | "
             f"{report.latency.p50_ms:.2f} | {report.latency.p95_ms:.2f} |"
