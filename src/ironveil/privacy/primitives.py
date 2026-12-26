@@ -85,9 +85,9 @@ def format_secret_marker(index: int) -> str:
     return f"<REDACTED_SECRET_{index}>"
 
 
-def normalize_placeholder(token: str) -> str:
-    """Normalize a Placeholder token for case-insensitive lookup."""
-    return token.upper()
+def normalize_placeholder(placeholder: str) -> str:
+    """Normalize a Placeholder for case-insensitive lookup."""
+    return placeholder.upper()
 
 
 def normalize_placeholder_mapping(mapping: Mapping[str, str]) -> dict[str, str]:

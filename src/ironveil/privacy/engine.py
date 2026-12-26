@@ -247,8 +247,8 @@ def rehydrate_text(text: str, mapping: Mapping[str, str]) -> str:
     normalized = normalize_placeholder_mapping(mapping)
 
     def _replace(match: re.Match[str]) -> str:
-        token = match.group(0)
-        return normalized.get(normalize_placeholder(token), token)
+        placeholder = match.group(0)
+        return normalized.get(normalize_placeholder(placeholder), placeholder)
 
     return PLACEHOLDER_PATTERN.sub(_replace, text)
 
