@@ -23,3 +23,8 @@ Thumbs.db
 
 # Local agent docs
 docs/agents/
+
+# Local-only docs
+docs/FAQ.md
+docs/show-me-ironveil-decisions.html
+docs/show-me-security-and-flow.html
