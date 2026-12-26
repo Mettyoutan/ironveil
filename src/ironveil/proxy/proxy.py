@@ -258,6 +258,31 @@ class RequestProxy:
                 overhead_ms=overhead_ms,
             )
 
+        async def _handle_upstream_error(
+            exc: UpstreamError,
+            *,
+            overhead_ms: int,
+        ) -> ProxyErrorOutcome:
+            logger.warning(
+                "upstream_request_failed request_id=%s tenant_id=%s error=%s",
+                active_request_id,
+                tenant.id,
+                type(exc).__name__,
+            )
+            await _record_audit(
+                "upstream_error",
+                mask=mask_result,
+                overhead_ms=overhead_ms,
+            )
+            return ProxyErrorOutcome(
+                status_code=502,
+                code="upstream_error",
+                message="Upstream Provider is unavailable or returned an error.",
+                entities_masked=entities_masked,
+                secrets_redacted=secrets_redacted,
+                overhead_ms=overhead_ms,
+            )
+
         try:
             if vault_used:
                 try:
@@ -274,25 +299,7 @@ class RequestProxy:
                         sanitized_payload
                     )
                 except UpstreamError as exc:
-                    logger.warning(
-                        "upstream_request_failed request_id=%s tenant_id=%s error=%s",
-                        active_request_id,
-                        tenant.id,
-                        type(exc).__name__,
-                    )
-                    await _record_audit(
-                        "upstream_error",
-                        mask=mask_result,
-                        overhead_ms=ingress_overhead_ms,
-                    )
-                    return ProxyErrorOutcome(
-                        status_code=502,
-                        code="upstream_error",
-                        message="Upstream Provider is unavailable or returned an error.",
-                        entities_masked=entities_masked,
-                        secrets_redacted=secrets_redacted,
-                        overhead_ms=ingress_overhead_ms,
-                    )
+                    return await _handle_upstream_error(exc, overhead_ms=ingress_overhead_ms)
 
                 if isinstance(upstream_result, UpstreamResponse):
                     await _record_audit(
@@ -314,8 +321,16 @@ class RequestProxy:
                     try:
                         stored_mapping = await self._vault.get(active_request_id)
                     except Exception as exc:
-                        await upstream_result.aclose()
                         vault_get_seconds = max(0.0, time.perf_counter() - vault_get_started)
+                        try:
+                            await upstream_result.aclose()
+                        except Exception as close_exc:
+                            logger.warning(
+                                "upstream_stream_close_failed request_id=%s tenant_id=%s error=%s",
+                                active_request_id,
+                                tenant.id,
+                                type(close_exc).__name__,
+                            )
                         return await _fail_closed_vault(
                             exc,
                             overhead_ms=int((ingress_overhead_seconds + vault_get_seconds) * 1000),
@@ -374,25 +389,7 @@ class RequestProxy:
             try:
                 upstream_response = await self._upstream.chat_completions(sanitized_payload)
             except UpstreamError as exc:
-                logger.warning(
-                    "upstream_request_failed request_id=%s tenant_id=%s error=%s",
-                    active_request_id,
-                    tenant.id,
-                    type(exc).__name__,
-                )
-                await _record_audit(
-                    "upstream_error",
-                    mask=mask_result,
-                    overhead_ms=ingress_overhead_ms,
-                )
-                return ProxyErrorOutcome(
-                    status_code=502,
-                    code="upstream_error",
-                    message="Upstream Provider is unavailable or returned an error.",
-                    entities_masked=entities_masked,
-                    secrets_redacted=secrets_redacted,
-                    overhead_ms=ingress_overhead_ms,
-                )
+                return await _handle_upstream_error(exc, overhead_ms=ingress_overhead_ms)
 
             vault_get_seconds = 0.0
             if vault_used:

@@ -612,3 +612,48 @@ async def test_proxy_non_streaming_passes_through_upstream_4xx_and_audits() -> N
     assert vault.active_keys == []
     assert len(audit.records) == 1
     assert audit.records[0].outcome == "upstream_error"
+
+
+@pytest.mark.parametrize("is_streaming", [False, True])
+async def test_proxy_best_effort_audit_failure_does_not_fail_response(
+    is_streaming: bool,
+) -> None:
+    class FailingAuditLogger:
+        async def record(self, event: Any) -> None:
+            raise RuntimeError("transient postgres outage")
+
+    vault = InMemoryVault()
+    upstream = (
+        FakeUpstream(stream_lines=[_sse_data_line("Halo <IV_NIK_1>"), "data: [DONE]"])
+        if is_streaming
+        else FakeUpstream(
+            response=UpstreamResponse(
+                status_code=200,
+                payload=_sample_completion("Halo <IV_NIK_1>"),
+            )
+        )
+    )
+    proxy = RequestProxy(
+        privacy_engine=_StubPrivacyEngine(),
+        ephemeral_vault=vault,
+        upstream_client=upstream,
+        audit_logger=FailingAuditLogger(),
+    )
+
+    outcome = await proxy.execute(
+        tenant=_make_tenant(),
+        payload={
+            "model": "gpt-4o-mini",
+            "stream": is_streaming,
+            "messages": [{"role": "user", "content": f"NIK {_SYNTHETIC_NIK}"}],
+        },
+    )
+
+    if is_streaming:
+        assert isinstance(outcome, ProxyStreamOutcome)
+        events = [event async for event in outcome.events]
+        assert any(_SYNTHETIC_NIK in event for event in events)
+    else:
+        assert isinstance(outcome, ProxyJsonOutcome)
+        assert _SYNTHETIC_NIK in outcome.payload["choices"][0]["message"]["content"]
+    assert vault.active_keys == []

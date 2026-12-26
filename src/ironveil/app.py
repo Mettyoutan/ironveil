@@ -282,10 +282,6 @@ def create_app(
         strict_block_secrets: bool,
         request_id: str,
         log_prefix: str = "",
-        tenant_id: uuid.UUID | None = None,
-        headers: dict[str, str] | None = None,
-        on_secret_blocked: Callable[[SecretBlockedError], Awaitable[None]] | None = None,
-        on_fail_closed: Callable[[], Awaitable[None]] | None = None,
     ) -> MaskResult | Response:
         engine: PrivacyEngine = app.state.privacy_engine
         try:
@@ -298,46 +294,23 @@ def create_app(
                 timeout=cfg.privacy_timeout_seconds,
             )
         except SecretBlockedError as exc:
-            if tenant_id is not None:
-                logger.info(
-                    "%ssecret_blocked request_id=%s tenant_id=%s",
-                    log_prefix,
-                    request_id,
-                    tenant_id,
-                )
-            else:
-                logger.info("%ssecret_blocked request_id=%s", log_prefix, request_id)
-            if on_secret_blocked is not None:
-                await on_secret_blocked(exc)
+            logger.info("%ssecret_blocked request_id=%s", log_prefix, request_id)
             return _error_response(
                 status_code=400,
                 code="secret_blocked",
                 message=str(exc),
-                headers=headers,
             )
         except (TimeoutError, PrivacyEngineUnavailableError, Exception) as exc:
-            if tenant_id is not None:
-                logger.warning(
-                    "%sprivacy_engine_failed request_id=%s tenant_id=%s error=%s",
-                    log_prefix,
-                    request_id,
-                    tenant_id,
-                    type(exc).__name__,
-                )
-            else:
-                logger.warning(
-                    "%sprivacy_engine_failed request_id=%s error=%s",
-                    log_prefix,
-                    request_id,
-                    type(exc).__name__,
-                )
-            if on_fail_closed is not None:
-                await on_fail_closed()
+            logger.warning(
+                "%sprivacy_engine_failed request_id=%s error=%s",
+                log_prefix,
+                request_id,
+                type(exc).__name__,
+            )
             return _error_response(
                 status_code=503,
                 code="privacy_engine_unavailable",
                 message="Privacy inspection unavailable; request rejected (fail-closed).",
-                headers=headers,
             )
 
     @app.post("/v1/chat/completions")

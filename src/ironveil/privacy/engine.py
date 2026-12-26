@@ -6,54 +6,28 @@ import copy
 import logging
 import re
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
-from ironveil.privacy.deterministic import (
+from ironveil.privacy.deterministic import DeterministicIndonesianDetector
+from ironveil.privacy.ner_onnx import NeuralNerDetector
+from ironveil.privacy.primitives import (
+    PLACEHOLDER_PATTERN,
     SECRET_ENTITY_TYPE,
     DetectedSpan,
-    DeterministicIndonesianDetector,
-    SpanSource,
+    MaskedSpan,
+    PrivacyEngineUnavailableError,
+    SecretBlockedError,
+    format_placeholder,
+    format_secret_marker,
+    normalize_placeholder,
+    normalize_placeholder_mapping,
     resolve_overlaps,
 )
-from ironveil.privacy.errors import PrivacyEngineUnavailableError
-from ironveil.privacy.ner_onnx import NeuralNerDetector
 from ironveil.privacy.secrets import SecretDetector
 
 logger = logging.getLogger("ironveil.privacy")
-
-_PLACEHOLDER_PATTERN = re.compile(r"<IV_[A-Z0-9_]+_\d+>", re.IGNORECASE)
-SECRET_BLOCKED_MESSAGE = (
-    "Request blocked because a Secret was detected and strict_block_secrets is enabled."
-)
-
-
-class SecretBlockedError(Exception):
-    """Raised when a Secret is detected and strict_block_secrets is enabled (HTTP 400)."""
-
-    def __init__(
-        self,
-        message: str = SECRET_BLOCKED_MESSAGE,
-        *,
-        entity_counts: Mapping[str, int] | None = None,
-        secrets_detected: int = 0,
-    ) -> None:
-        super().__init__(message)
-        self.entity_counts: dict[str, int] = dict(entity_counts or {})
-        self.secrets_detected: int = secrets_detected
-
-
-@dataclass(frozen=True)
-class MaskedSpan:
-    """Resolved Sensitive Entity span with its assigned Placeholder or Redaction marker."""
-
-    entity_type: str
-    source: SpanSource
-    start: int
-    end: int
-    score: float
-    placeholder: str
 
 
 @dataclass(frozen=True)
@@ -172,6 +146,14 @@ class DefaultPrivacyEngine:
                 return self._detect_layer1(text)
             layer1_future = executor.submit(self._detect_layer1, text)
             layer2_future = executor.submit(self._detect_neural, text)
+            done, _ = wait(
+                (layer1_future, layer2_future),
+                return_when=FIRST_EXCEPTION,
+            )
+            for future in done:
+                exc = future.exception()
+                if exc is not None:
+                    raise exc
             return [*layer1_future.result(), *layer2_future.result()]
 
         def _run_masking(executor: ThreadPoolExecutor | None) -> None:
@@ -193,7 +175,7 @@ class DefaultPrivacyEngine:
                         replacement = secret_to_marker.get(span.text)
                         if replacement is None:
                             next_secret_idx = len(secret_to_marker) + 1
-                            replacement = f"<REDACTED_SECRET_{next_secret_idx}>"
+                            replacement = format_secret_marker(next_secret_idx)
                             secret_to_marker[span.text] = replacement
                         secrets_redacted += 1
                     else:
@@ -202,7 +184,7 @@ class DefaultPrivacyEngine:
                         if replacement is None:
                             next_index = type_indices.get(span.entity_type, 0) + 1
                             type_indices[span.entity_type] = next_index
-                            replacement = f"<IV_{span.entity_type}_{next_index}>"
+                            replacement = format_placeholder(span.entity_type, next_index)
                             value_to_placeholder[key] = replacement
                             placeholder_to_value[replacement] = span.text
 
@@ -230,8 +212,14 @@ class DefaultPrivacyEngine:
                     _transform_message_content(message, sanitize_text)
 
         if self._neural_detector is not None:
-            with ThreadPoolExecutor(max_workers=2) as executor:
+            executor = ThreadPoolExecutor(max_workers=2)
+            try:
                 _run_masking(executor)
+            except BaseException:
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                executor.shutdown(wait=True)
         else:
             _run_masking(None)
 
@@ -256,13 +244,13 @@ def rehydrate_text(text: str, mapping: Mapping[str, str]) -> str:
     if not text or not mapping:
         return text
 
-    normalized = {placeholder.upper(): raw_value for placeholder, raw_value in mapping.items()}
+    normalized = normalize_placeholder_mapping(mapping)
 
     def _replace(match: re.Match[str]) -> str:
         token = match.group(0)
-        return normalized.get(token.upper(), token)
+        return normalized.get(normalize_placeholder(token), token)
 
-    return _PLACEHOLDER_PATTERN.sub(_replace, text)
+    return PLACEHOLDER_PATTERN.sub(_replace, text)
 
 
 def rehydrate_chat_completion(

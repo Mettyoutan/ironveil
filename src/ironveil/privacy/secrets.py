@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from typing import NamedTuple
 
-from ironveil.privacy.deterministic import SECRET_ENTITY_TYPE, DetectedSpan, resolve_overlaps
+from ironveil.privacy.primitives import SECRET_ENTITY_TYPE, DetectedSpan, resolve_overlaps
 
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"

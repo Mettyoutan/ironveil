@@ -10,8 +10,11 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-from ironveil.privacy.deterministic import DetectedSpan, resolve_overlaps
-from ironveil.privacy.errors import PrivacyEngineUnavailableError
+from ironveil.privacy.primitives import (
+    DetectedSpan,
+    PrivacyEngineUnavailableError,
+    resolve_overlaps,
+)
 
 logger = logging.getLogger("ironveil.privacy.ner_onnx")
 

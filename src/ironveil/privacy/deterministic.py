@@ -5,13 +5,14 @@ from __future__ import annotations
 import re
 import string
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 import spacy
 from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer, RecognizerRegistry
 from presidio_analyzer.context_aware_enhancers import LemmaContextAwareEnhancer
 from presidio_analyzer.nlp_engine import NlpArtifacts, NlpEngine
+
+from ironveil.privacy.primitives import DetectedSpan, resolve_overlaps
 
 # Official Kemendagri 2-digit Indonesian province codes (38 provinces).
 KEMENDAGRI_PROVINCE_CODES: frozenset[str] = frozenset(
@@ -91,28 +92,6 @@ _POSITIVE_CONTEXT_RE: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
 }
-
-_ENTITY_PRIORITY: dict[str, int] = {
-    "NIK": 4,
-    "NPWP": 3,
-    "PAYMENT_CARD": 2,
-    "PHONE": 1,
-}
-
-
-SpanSource = Literal["secret", "deterministic", "neural_ner"]
-
-
-@dataclass(frozen=True)
-class DetectedSpan:
-    """Normalized Sensitive Entity span returned by Layer 1 or Layer 2 detection."""
-
-    entity_type: str
-    start: int
-    end: int
-    score: float
-    text: str
-    source: SpanSource = "deterministic"
 
 
 def is_valid_kemendagri_nik(candidate: str) -> bool:
@@ -402,40 +381,6 @@ def _is_suppressed_by_negative_context(text: str, start: int, entity_type: str) 
     pos_re = _POSITIVE_CONTEXT_RE[entity_type]
     pos_matches = list(pos_re.finditer(clause))
     return not (pos_matches and pos_matches[-1].start() >= last_neg_pos)
-
-
-SECRET_ENTITY_TYPE = "SECRET"
-
-_SOURCE_PRIORITY: dict[SpanSource, int] = {
-    "secret": 0,
-    "deterministic": 1,
-    "neural_ner": 2,
-}
-
-
-def resolve_overlaps(spans: list[DetectedSpan]) -> list[DetectedSpan]:
-    """Resolve overlapping spans (Secret > Deterministic > Neural NER, then score/len/priority)."""
-    ordered = sorted(
-        spans,
-        key=lambda s: (
-            0
-            if s.entity_type == SECRET_ENTITY_TYPE or s.source == "secret"
-            else _SOURCE_PRIORITY.get(s.source, 1),
-            -s.score,
-            -(s.end - s.start),
-            -_ENTITY_PRIORITY.get(s.entity_type, 0),
-            s.start,
-        ),
-    )
-    accepted: list[DetectedSpan] = []
-    for candidate in ordered:
-        if any(
-            not (candidate.end <= existing.start or candidate.start >= existing.end)
-            for existing in accepted
-        ):
-            continue
-        accepted.append(candidate)
-    return sorted(accepted, key=lambda s: s.start)
 
 
 class DeterministicIndonesianDetector:

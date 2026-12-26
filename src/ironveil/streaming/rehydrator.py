@@ -4,8 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from ironveil.privacy.primitives import (
+    PLACEHOLDER_PREFIX,
+    normalize_placeholder,
+    normalize_placeholder_mapping,
+)
+
 DEFAULT_MAX_PLACEHOLDER_LEN = 32
-_TRIGGER_PREFIX = "<IV_"
 
 
 class StreamRehydrator:
@@ -22,11 +27,9 @@ class StreamRehydrator:
         *,
         max_placeholder_len: int | None = None,
     ) -> None:
-        self._normalized: dict[str, str] = {
-            placeholder.upper(): raw_value for placeholder, raw_value in mapping.items()
-        }
+        self._normalized: dict[str, str] = normalize_placeholder_mapping(mapping)
         if max_placeholder_len is not None:
-            min_len = len(_TRIGGER_PREFIX) + 1
+            min_len = len(PLACEHOLDER_PREFIX) + 1
             if max_placeholder_len < min_len:
                 raise ValueError(f"max_placeholder_len must be at least {min_len}")
             self._max_placeholder_len = max_placeholder_len
@@ -60,29 +63,29 @@ class StreamRehydrator:
                 i = lt
 
             rem = buf[i:]
-            rem_upper = rem.upper()
+            rem_normalized = normalize_placeholder(rem)
 
-            if len(rem) < len(_TRIGGER_PREFIX):
-                if _TRIGGER_PREFIX.startswith(rem_upper):
+            if len(rem) < len(PLACEHOLDER_PREFIX):
+                if PLACEHOLDER_PREFIX.startswith(rem_normalized):
                     self._buffer = rem
                     break
                 out.append("<")
                 i += 1
                 continue
 
-            if not rem_upper.startswith(_TRIGGER_PREFIX):
+            if not rem_normalized.startswith(PLACEHOLDER_PREFIX):
                 out.append("<")
                 i += 1
                 continue
 
-            j = i + len(_TRIGGER_PREFIX)
+            j = i + len(PLACEHOLDER_PREFIX)
             closed = False
             invalid = False
             while j < n and (j - i) < self._max_placeholder_len:
                 ch = buf[j]
                 if ch == ">":
                     candidate = buf[i : j + 1]
-                    out.append(self._normalized.get(candidate.upper(), candidate))
+                    out.append(self._normalized.get(normalize_placeholder(candidate), candidate))
                     i = j + 1
                     closed = True
                     break

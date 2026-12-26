@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from ironveil.privacy import DetectedSpan, SecretDetector, resolve_overlaps, shannon_entropy
+from ironveil.privacy import DetectedSpan, SecretDetector
+from ironveil.privacy.primitives import resolve_overlaps
+from ironveil.privacy.secrets import shannon_entropy
 
 
 @pytest.fixture(scope="module")
