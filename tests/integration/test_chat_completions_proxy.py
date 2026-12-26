@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from ironveil.app import create_app
+from ironveil.audit import InMemoryAuditLogger
 from ironveil.auth import InMemoryTenantRepository, Tenant, VirtualKey, generate_virtual_key
 from ironveil.config import Settings
 from ironveil.privacy import DefaultPrivacyEngine, PrivacyEngine
@@ -70,6 +71,7 @@ def _build_proxy_app(
         upstream_client=fake_upstream,
         ephemeral_vault=active_vault,
         privacy_engine=privacy_engine or _SHARED_PRIVACY_ENGINE,
+        audit_logger=InMemoryAuditLogger(),
     )
     return app, vkey, fake_upstream, active_vault
 

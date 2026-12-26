@@ -17,6 +17,13 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from ironveil import __version__
+from ironveil.audit import (
+    AuditLogger,
+    AuditOutcome,
+    AuditRecord,
+    PostgresAuditLogger,
+    emit_audit_record,
+)
 from ironveil.auth import PostgresTenantRepository, TenantAuthenticator, TenantRepository
 from ironveil.config import Settings, get_settings
 from ironveil.privacy import (
@@ -85,6 +92,7 @@ def create_app(
     upstream_client: UpstreamClient | None = None,
     ephemeral_vault: EphemeralVault | None = None,
     privacy_engine: PrivacyEngine | None = None,
+    audit_logger: AuditLogger | None = None,
 ) -> FastAPI:
     """Create and configure the IronVeil FastAPI application.
 
@@ -103,6 +111,8 @@ def create_app(
         Optional EphemeralVault adapter (defaults to RedisVault in lifespan).
     privacy_engine:
         Optional PrivacyEngine adapter (defaults to DefaultPrivacyEngine in lifespan).
+    audit_logger:
+        Optional AuditLogger adapter (defaults to PostgresAuditLogger in lifespan).
     """
     cfg = settings or get_settings()
     _configure_logging(cfg.log_level)
@@ -160,6 +170,9 @@ def create_app(
         )
         instance.state.privacy_engine = (
             privacy_engine if privacy_engine is not None else DefaultPrivacyEngine()
+        )
+        instance.state.audit_logger = (
+            audit_logger if audit_logger is not None else PostgresAuditLogger(pg_pool)
         )
 
         if upstream_client is not None:
@@ -313,6 +326,42 @@ def create_app(
                 headers=privacy_headers,
             )
 
+        raw_model = payload.get("model")
+        requested_model = (
+            raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else "unknown"
+        )
+        routed_model = requested_model
+        request_uuid = uuid.UUID(request_id)
+        started_at: float = request.state.started_at
+        audit_logger_instance: AuditLogger = app.state.audit_logger
+
+        async def _record_audit(
+            outcome: AuditOutcome,
+            *,
+            mask: MaskResult | None = None,
+        ) -> None:
+            total_latency_ms = max(0, int((time.perf_counter() - started_at) * 1000))
+            overhead_ms = (
+                request.state.overhead_ms
+                if request.state.overhead_ms is not None
+                else total_latency_ms
+            )
+            await emit_audit_record(
+                audit_logger_instance,
+                AuditRecord(
+                    request_id=request_uuid,
+                    tenant_id=tenant.id,
+                    requested_model=requested_model,
+                    routed_model=routed_model,
+                    is_streaming=is_streaming,
+                    outcome=outcome,
+                    entity_counts=mask.entity_counts if mask is not None else {},
+                    secrets_redacted=mask.secrets_redacted if mask is not None else 0,
+                    proxy_overhead_ms=overhead_ms,
+                    total_latency_ms=total_latency_ms,
+                ),
+            )
+
         engine: PrivacyEngine = app.state.privacy_engine
         if isinstance(raw_messages, list):
             try:
@@ -330,6 +379,7 @@ def create_app(
                     request_id,
                     tenant.id,
                 )
+                await _record_audit("blocked_secret")
                 return _error_response(
                     status_code=400,
                     code="secret_blocked",
@@ -343,6 +393,7 @@ def create_app(
                     tenant.id,
                     type(exc).__name__,
                 )
+                await _record_audit("fail_closed")
                 return _error_response(
                     status_code=503,
                     code="privacy_engine_unavailable",
@@ -357,6 +408,11 @@ def create_app(
         privacy_headers = _privacy_headers(
             entities_masked=mask_result.total_entities_masked,
             secrets_redacted=mask_result.secrets_redacted,
+        )
+        default_success_outcome: AuditOutcome = (
+            "masked"
+            if (mask_result.total_entities_masked > 0 or mask_result.secrets_redacted > 0)
+            else "allowed"
         )
 
         vault: EphemeralVault = app.state.ephemeral_vault
@@ -377,21 +433,36 @@ def create_app(
                     type(exc).__name__,
                 )
 
-        try:
-            if vault_used:
+        async def _put_vault_or_fail_closed() -> None:
+            try:
                 await vault.put(
                     request_id,
                     mask_result.mapping,
                     ttl_seconds=cfg.vault_ttl_seconds,
                 )
+            except VaultError:
+                raise
+            except Exception as exc:
+                raise VaultError(f"Unexpected vault write error: {type(exc).__name__}") from exc
 
-            request.state.overhead_ms = max(
-                0, int((time.perf_counter() - request.state.started_at) * 1000)
-            )
+        async def _get_vault_or_fail_closed() -> dict[str, str]:
+            try:
+                return await vault.get(request_id)
+            except VaultError:
+                raise
+            except Exception as exc:
+                raise VaultError(f"Unexpected vault read error: {type(exc).__name__}") from exc
+
+        try:
+            if vault_used:
+                await _put_vault_or_fail_closed()
+
+            request.state.overhead_ms = max(0, int((time.perf_counter() - started_at) * 1000))
 
             if is_streaming:
                 upstream_result = await upstream.stream_chat_completions(sanitized_payload)
                 if isinstance(upstream_result, UpstreamResponse):
+                    await _record_audit("upstream_error", mask=mask_result)
                     return JSONResponse(
                         status_code=upstream_result.status_code,
                         content=upstream_result.payload,
@@ -400,7 +471,7 @@ def create_app(
 
                 try:
                     vault_get_started = time.perf_counter()
-                    stored_mapping = await vault.get(request_id) if vault_used else {}
+                    stored_mapping = await _get_vault_or_fail_closed() if vault_used else {}
                     if vault_used:
                         request.state.overhead_ms += int(
                             (time.perf_counter() - vault_get_started) * 1000
@@ -410,6 +481,7 @@ def create_app(
                     raise
 
                 stream_cleaned = False
+                stream_outcome: AuditOutcome = default_success_outcome
 
                 async def _cleanup_stream_resources() -> None:
                     nonlocal stream_cleaned
@@ -419,14 +491,21 @@ def create_app(
                     try:
                         await upstream_result.aclose()
                     finally:
-                        await _cleanup_vault()
+                        try:
+                            await _cleanup_vault()
+                        finally:
+                            await _record_audit(stream_outcome, mask=mask_result)
 
                 async def _event_stream() -> AsyncIterator[str]:
+                    nonlocal stream_outcome
                     try:
                         async for event in rehydrate_sse_stream(
                             upstream_result.lines, stored_mapping
                         ):
                             yield event
+                    except Exception:
+                        stream_outcome = "upstream_error"
+                        raise
                     finally:
                         await _cleanup_stream_resources()
 
@@ -442,7 +521,7 @@ def create_app(
             upstream_response = await upstream.chat_completions(sanitized_payload)
 
             if vault_used:
-                stored_mapping = await vault.get(request_id)
+                stored_mapping = await _get_vault_or_fail_closed()
                 response_payload = rehydrate_chat_completion(
                     upstream_response.payload,
                     stored_mapping,
@@ -450,6 +529,12 @@ def create_app(
             else:
                 response_payload = upstream_response.payload
 
+            non_stream_outcome: AuditOutcome = (
+                "upstream_error"
+                if upstream_response.status_code >= 400
+                else default_success_outcome
+            )
+            await _record_audit(non_stream_outcome, mask=mask_result)
             return JSONResponse(
                 status_code=upstream_response.status_code,
                 content=response_payload,
@@ -462,6 +547,7 @@ def create_app(
                 tenant.id,
                 type(exc).__name__,
             )
+            await _record_audit("upstream_error", mask=mask_result)
             return _error_response(
                 status_code=502,
                 code="upstream_error",
@@ -475,6 +561,7 @@ def create_app(
                 tenant.id,
                 type(exc).__name__,
             )
+            await _record_audit("fail_closed", mask=mask_result)
             return _error_response(
                 status_code=503,
                 code="privacy_engine_unavailable",
