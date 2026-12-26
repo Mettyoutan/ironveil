@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ from ironveil.app import create_app
 from ironveil.audit import InMemoryAuditLogger
 from ironveil.auth import InMemoryTenantRepository, Tenant, VirtualKey, generate_virtual_key
 from ironveil.config import Settings
+from ironveil.privacy import DefaultPrivacyEngine, GlinerOnnxDetector
 from ironveil.upstream import FakeUpstream, UpstreamResponse
 from ironveil.vault import InMemoryVault
 
@@ -139,3 +141,62 @@ def test_lifespan_fails_closed_when_ner_onnx_enabled_and_model_load_fails(
     assert vault.active_keys == []
     assert len(audit.records) == 1
     assert audit.records[0].outcome == "fail_closed"
+
+
+def test_inference_error_fails_closed_and_marks_ready_unavailable() -> None:
+    class _CrashingGlinerModel:
+        def predict_entities(
+            self,
+            text: str,
+            labels: Sequence[str],
+            *,
+            threshold: float = 0.5,
+        ) -> list[dict[str, Any]]:
+            raise RuntimeError("ort execution provider crash")
+
+    tenant, vkey = _make_tenant()
+    upstream = FakeUpstream(
+        response=UpstreamResponse(status_code=200, payload=_sample_completion("should not reach"))
+    )
+    vault = InMemoryVault()
+    audit = InMemoryAuditLogger()
+
+    async def ok() -> bool:
+        return True
+
+    detector = GlinerOnnxDetector(model_loader=lambda *_args: _CrashingGlinerModel())
+    app = create_app(
+        settings=Settings(_env_file=None, readiness_timeout_seconds=1.0),  # type: ignore[call-arg]
+        readiness_checks={"postgres": ok, "redis": ok},
+        tenant_repository=InMemoryTenantRepository([tenant]),
+        upstream_client=upstream,
+        ephemeral_vault=vault,
+        privacy_engine=DefaultPrivacyEngine(neural_detector=detector),
+        audit_logger=audit,
+    )
+
+    with TestClient(app) as client:
+        assert client.get("/ready").status_code == 200
+
+        chat_resp = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "Nama saya Budi Santoso."}],
+            },
+        )
+        ready_after = client.get("/ready")
+
+    assert chat_resp.status_code == 503
+    assert chat_resp.json()["error"]["code"] == "privacy_engine_unavailable"
+    assert upstream.received_payloads == []
+    assert vault.active_keys == []
+    assert len(audit.records) == 1
+    assert audit.records[0].outcome == "fail_closed"
+
+    assert ready_after.status_code == 503
+    assert ready_after.json() == {
+        "status": "not_ready",
+        "checks": {"postgres": "ok", "redis": "ok", "privacy_engine": "unavailable"},
+    }

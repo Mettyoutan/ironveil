@@ -185,7 +185,7 @@ def test_gliner_onnx_detector_stays_fail_closed_when_model_load_fails() -> None:
         detector.detect("Halo Budi Santoso.")
 
 
-def test_gliner_onnx_detector_raises_privacy_engine_unavailable_on_inference_error() -> None:
+def test_gliner_onnx_detector_marks_unready_and_raises_on_inference_error() -> None:
     detector = GlinerOnnxDetector(
         model_loader=lambda *_args: _FakeGlinerModel(error=RuntimeError("ort session crash"))
     )
@@ -193,3 +193,4 @@ def test_gliner_onnx_detector_raises_privacy_engine_unavailable_on_inference_err
     assert detector.is_ready() is True
     with pytest.raises(PrivacyEngineUnavailableError):
         detector.detect("Halo Budi Santoso.")
+    assert detector.is_ready() is False

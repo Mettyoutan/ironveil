@@ -20,13 +20,7 @@ DEFAULT_GLINER_ONNX_FILE = "onnx/model.onnx"
 _GLINER_QUERY_LABELS: tuple[str, ...] = ("person", "address")
 _LABEL_TO_CANONICAL: dict[str, str] = {
     "person": "PERSON",
-    "per": "PERSON",
-    "person name": "PERSON",
-    "full name": "PERSON",
     "address": "ADDRESS",
-    "street address": "ADDRESS",
-    "home address": "ADDRESS",
-    "residential address": "ADDRESS",
 }
 
 
@@ -51,7 +45,6 @@ class _GlinerModel(Protocol):
         labels: Sequence[str],
         *,
         threshold: float = 0.5,
-        **kwargs: Any,
     ) -> list[dict[str, Any]]: ...
 
 
@@ -118,7 +111,7 @@ class GlinerOnnxDetector:
         )
         self._lock = threading.Lock()
         self._model: _GlinerModel | None = None
-        self._load_error_type: str | None = None
+        self._error_type: str | None = None
 
         loader = model_loader or _default_gliner_loader
         source = self._model_path if self._model_path is not None else self._model_id
@@ -127,21 +120,21 @@ class GlinerOnnxDetector:
         try:
             self._model = loader(source, self._onnx_model_file, local_files_only)
         except Exception as exc:
-            self._load_error_type = type(exc).__name__
+            self._error_type = type(exc).__name__
             logger.warning(
                 "gliner_onnx_load_failed source=%s local_only=%s error=%s",
                 source,
                 local_files_only,
-                self._load_error_type,
+                self._error_type,
             )
 
     def is_ready(self) -> bool:
-        return self._model is not None
+        return self._model is not None and self._error_type is None
 
     def detect(self, text: str) -> list[DetectedSpan]:
-        if self._model is None:
+        if not self.is_ready() or self._model is None:
             raise PrivacyEngineUnavailableError(
-                f"GLiNER ONNX detector is not initialized ({self._load_error_type or 'unknown'})."
+                f"GLiNER ONNX detector is unavailable ({self._error_type or 'uninitialized'})."
             )
         if not text:
             return []
@@ -153,11 +146,14 @@ class GlinerOnnxDetector:
                     list(_GLINER_QUERY_LABELS),
                     threshold=self._threshold,
                 )
-        except PrivacyEngineUnavailableError:
+        except PrivacyEngineUnavailableError as exc:
+            self._error_type = type(exc).__name__
             raise
         except Exception as exc:
+            self._error_type = type(exc).__name__
+            logger.warning("gliner_onnx_inference_failed error=%s", self._error_type)
             raise PrivacyEngineUnavailableError(
-                f"GLiNER ONNX inference failed: {type(exc).__name__}"
+                f"GLiNER ONNX inference failed: {self._error_type}"
             ) from exc
 
         spans: list[DetectedSpan] = []
