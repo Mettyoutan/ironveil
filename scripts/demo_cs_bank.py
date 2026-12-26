@@ -29,7 +29,7 @@ SYNTHETIC_NPWP = "09.254.294.3-407.000"
 SYNTHETIC_PHONE_LOCAL = "0812-3456-7890"
 SYNTHETIC_PHONE_PLUS62 = "+62 813-9876-5432"
 SYNTHETIC_HARD_NEGATIVE_ORDER_ID = "ORDER-9988776655443322"
-SYNTHETIC_SECRET_KEY = "sk-proj-TestFakeKey9a8b7c6d5e4f3g2h1i0j9k8l"
+SYNTHETIC_SECRET = "sk-proj-TestFakeKey9a8b7c6d5e4f3g2h1i0j9k8l"
 
 
 @dataclass(frozen=True)
@@ -45,13 +45,19 @@ class DemoScenarioResult:
     content: str
 
 
-def _parse_int_header(value: str | None) -> int:
-    if value is None:
-        return 0
+def _require_header(headers: Mapping[str, str], name: str) -> str:
+    value = headers.get(name)
+    if not value:
+        raise ValueError(f"Missing required IronVeil observability header: {name}")
+    return value
+
+
+def _parse_int_header(headers: Mapping[str, str], name: str) -> int:
+    raw = _require_header(headers, name)
     try:
-        return int(value)
-    except ValueError:
-        return 0
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer header {name}={raw!r}") from exc
 
 
 def _build_result(
@@ -64,10 +70,10 @@ def _build_result(
     return DemoScenarioResult(
         title=title,
         is_streaming=is_streaming,
-        request_id=headers.get("X-IronVeil-Request-Id", ""),
-        entities_masked=_parse_int_header(headers.get("X-IronVeil-Entities-Masked")),
-        secrets_redacted=_parse_int_header(headers.get("X-IronVeil-Secrets-Redacted")),
-        overhead_ms=_parse_int_header(headers.get("X-IronVeil-Overhead-Ms")),
+        request_id=_require_header(headers, "X-IronVeil-Request-Id"),
+        entities_masked=_parse_int_header(headers, "X-IronVeil-Entities-Masked"),
+        secrets_redacted=_parse_int_header(headers, "X-IronVeil-Secrets-Redacted"),
+        overhead_ms=_parse_int_header(headers, "X-IronVeil-Overhead-Ms"),
         content=content,
     )
 
@@ -180,7 +186,7 @@ def run_demo(
                 "role": "user",
                 "content": (
                     f"Tiket eskalasi untuk NIK {SYNTHETIC_NIK_MALE}: log integrasi "
-                    f"terlanjur memuat {SYNTHETIC_SECRET_KEY}. Tolong rangkum insidennya."
+                    f"terlanjur memuat {SYNTHETIC_SECRET}. Tolong rangkum insidennya."
                 ),
             },
         ],

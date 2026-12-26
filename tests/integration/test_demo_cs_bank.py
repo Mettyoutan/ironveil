@@ -31,7 +31,7 @@ from demo_cs_bank import (  # noqa: E402
     SYNTHETIC_NPWP,
     SYNTHETIC_PHONE_LOCAL,
     SYNTHETIC_PHONE_PLUS62,
-    SYNTHETIC_SECRET_KEY,
+    SYNTHETIC_SECRET,
     run_demo,
 )
 
@@ -76,13 +76,11 @@ class _EchoPlaceholderUpstream:
         captured = dict(payload)
         self.received_payloads.append(captured)
         model = str(captured.get("model", "gpt-4o-mini"))
+        last_user = str(captured["messages"][-1]["content"])
 
-        # Split placeholders across SSE chunk boundaries to exercise StreamRehydrator.
-        pieces = [
-            "Verifikasi berhasil untuk NIK <IV_N",
-            "IK_1> dengan nomor telepon <IV_PH",
-            "ONE_1>. Tiket CS sedang diproses.",
-        ]
+        # Slice the masked upstream text into 5-char chunks to split placeholders across SSE frames.
+        echo_text = f"Verifikasi CS Bank: {last_user}"
+        pieces = [echo_text[i : i + 5] for i in range(0, len(echo_text), 5)]
 
         async def _lines() -> AsyncIterator[str]:
             for idx, piece in enumerate(pieces):
@@ -178,11 +176,11 @@ def test_demo_cs_bank_runs_all_scenarios_via_openai_sdk() -> None:
     assert secret_redaction.entities_masked >= 1
     assert secret_redaction.secrets_redacted == 1
     assert SYNTHETIC_NIK_MALE in secret_redaction.content
-    assert SYNTHETIC_SECRET_KEY not in secret_redaction.content
+    assert SYNTHETIC_SECRET not in secret_redaction.content
     assert "<REDACTED_SECRET_1>" in secret_redaction.content
 
     upstream_secret = json.dumps(upstream.received_payloads[2])
-    assert SYNTHETIC_SECRET_KEY not in upstream_secret
+    assert SYNTHETIC_SECRET not in upstream_secret
     assert "<REDACTED_SECRET_1>" in upstream_secret
 
     # Ephemeral Vault must be empty after all requests finish

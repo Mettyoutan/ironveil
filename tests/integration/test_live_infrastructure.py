@@ -32,16 +32,21 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from create_tenant import create_tenant  # noqa: E402
+from demo_cs_bank import (  # noqa: E402
+    SYNTHETIC_NIK_MALE as SYNTHETIC_NIK,
+)
+from demo_cs_bank import (  # noqa: E402
+    SYNTHETIC_NPWP,
+    SYNTHETIC_SECRET,
+)
+from demo_cs_bank import (  # noqa: E402
+    SYNTHETIC_PHONE_LOCAL as SYNTHETIC_PHONE,
+)
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("IRONVEIL_RUN_LIVE_INFRA_TESTS") != "1",
     reason="Set IRONVEIL_RUN_LIVE_INFRA_TESTS=1 with Docker Compose Postgres & Redis running.",
 )
-
-SYNTHETIC_NIK = "3273011508950001"
-SYNTHETIC_NPWP = "09.254.294.3-407.000"
-SYNTHETIC_PHONE = "0812-3456-7890"
-SYNTHETIC_SECRET = "sk-proj-TestFakeKey9a8b7c6d5e4f3g2h1i0j9k8l"
 
 
 class _EchoUpstream:
@@ -87,7 +92,9 @@ class _EchoUpstream:
     ) -> UpstreamStream | UpstreamResponse:
         await self._snapshot_active_vault_keys()
         model = str(payload.get("model", "gpt-4o-mini"))
-        pieces = ["Stream NIK <IV_N", "IK_1> dan HP <IV_PH", "ONE_1> selesai."]
+        last_user = str(payload["messages"][-1]["content"])
+        echo_text = f"Stream Echo: {last_user}"
+        pieces = [echo_text[i : i + 5] for i in range(0, len(echo_text), 5)]
 
         async def _lines() -> AsyncIterator[str]:
             for idx, piece in enumerate(pieces):
