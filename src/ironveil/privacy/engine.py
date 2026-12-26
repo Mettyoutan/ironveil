@@ -7,8 +7,9 @@ import logging
 import re
 import threading
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, Self
 
@@ -95,13 +96,8 @@ def _transform_message_content(
     transform: Callable[[str], str],
 ) -> None:
     """Apply a string transform to OpenAI message content (plain string or multipart text)."""
-    content = message.get("content")
-    if isinstance(content, str):
-        message["content"] = transform(content)
-    elif isinstance(content, list):
-        for part in content:
-            if isinstance(part, dict) and isinstance(part.get("text"), str):
-                part["text"] = transform(part["text"])
+    for seg in _extract_text_segments([message]):
+        seg.container[seg.key] = transform(seg.text)
 
 
 class DefaultPrivacyEngine:
@@ -146,28 +142,39 @@ class DefaultPrivacyEngine:
         if executor is not None:
             executor.shutdown(wait=True)
 
-    def _acquire_executor(self) -> tuple[ThreadPoolExecutor, bool]:
+    @contextmanager
+    def _executor_scope(self) -> Iterator[ThreadPoolExecutor]:
         with self._executor_lock:
             if self._closed:
-                return (
-                    ThreadPoolExecutor(
-                        max_workers=self._max_workers,
-                        thread_name_prefix="ironveil-privacy-fallback",
-                    ),
-                    True,
-                )
-            if self._executor is None:
                 executor = ThreadPoolExecutor(
                     max_workers=self._max_workers,
-                    thread_name_prefix="ironveil-privacy",
+                    thread_name_prefix="ironveil-privacy-fallback",
                 )
-                self._executor = executor
-                self._executor_finalizer = weakref.finalize(
-                    self,
-                    _shutdown_executor_quietly,
-                    executor,
-                )
-            return self._executor, False
+                ephemeral = True
+            else:
+                if self._executor is None:
+                    created = ThreadPoolExecutor(
+                        max_workers=self._max_workers,
+                        thread_name_prefix="ironveil-privacy",
+                    )
+                    self._executor = created
+                    self._executor_finalizer = weakref.finalize(
+                        self,
+                        _shutdown_executor_quietly,
+                        created,
+                    )
+                executor = self._executor
+                ephemeral = False
+
+        try:
+            yield executor
+        except BaseException:
+            if ephemeral:
+                executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            if ephemeral:
+                executor.shutdown(wait=True)
 
     def is_ready(self) -> bool:
         """Return True when Layer 1 and any configured Layer 2 Neural NER detector are ready."""
@@ -214,8 +221,7 @@ class DefaultPrivacyEngine:
                 spans_by_segment[idx] = self._detect_layer1(text)
             return spans_by_segment
 
-        executor, ephemeral = self._acquire_executor()
-        try:
+        with self._executor_scope() as executor:
             submitted: list[tuple[int, Future[list[DetectedSpan]], Future[list[DetectedSpan]]]] = []
             all_futures: list[Future[list[DetectedSpan]]] = []
             for idx, text in non_empty:
@@ -234,13 +240,6 @@ class DefaultPrivacyEngine:
 
             for idx, layer1_future, layer2_future in submitted:
                 spans_by_segment[idx] = [*layer1_future.result(), *layer2_future.result()]
-        except BaseException:
-            if ephemeral:
-                executor.shutdown(wait=False, cancel_futures=True)
-            raise
-        else:
-            if ephemeral:
-                executor.shutdown(wait=True)
 
         return spans_by_segment
 

@@ -261,3 +261,43 @@ def test_lifespan_teardown_closes_owned_privacy_engine(
         assert resp.json()["choices"][0]["message"]["content"] == "Halo Budi Santoso"
 
     assert close_calls == 1
+
+
+def test_lifespan_teardown_does_not_close_injected_privacy_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant, _ = _make_tenant()
+    injected_engine = DefaultPrivacyEngine(
+        neural_detector=FakeNeuralNerDetector(entities={"Budi Santoso": "PERSON"})
+    )
+    close_calls = 0
+    original_close = injected_engine.close
+
+    def _spy_close() -> None:
+        nonlocal close_calls
+        close_calls += 1
+        original_close()
+
+    monkeypatch.setattr(injected_engine, "close", _spy_close)
+
+    async def ok() -> bool:
+        return True
+
+    app = create_app(
+        settings=Settings(_env_file=None, readiness_timeout_seconds=1.0),  # type: ignore[call-arg]
+        readiness_checks={"postgres": ok, "redis": ok},
+        tenant_repository=InMemoryTenantRepository([tenant]),
+        upstream_client=FakeUpstream(
+            response=UpstreamResponse(status_code=200, payload=_sample_completion("OK"))
+        ),
+        ephemeral_vault=InMemoryVault(),
+        privacy_engine=injected_engine,
+        audit_logger=InMemoryAuditLogger(),
+    )
+
+    try:
+        with TestClient(app) as client:
+            assert client.get("/ready").status_code == 200
+        assert close_calls == 0
+    finally:
+        original_close()
