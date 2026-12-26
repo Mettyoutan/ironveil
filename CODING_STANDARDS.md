@@ -10,7 +10,7 @@ Review-time standards for IronVeil. Mechanical style, lint, and type checks live
 
 ## Module Boundaries
 
-- **Thin composition root:** Keep `src/ironveil/app.py` limited to wiring, middleware, and thin HTTP handlers. Move domain logic, protocol parsing, and persistence into focused subpackages (`auth/`, `upstream/`, `privacy/`, `streaming/`, `vault/`, `audit/`).
+- **Thin composition root:** Keep `src/ironveil/app.py` limited to wiring, middleware, and thin HTTP handlers. Move domain logic, protocol parsing, and persistence into focused subpackages under `src/ironveil/`.
 - **Injectable adapters:** Every external boundary (PostgreSQL, Redis, Upstream Provider, Privacy Engine) sits behind a `Protocol` with an in-memory/fake adapter so HTTP integration tests run without live infrastructure.
 - **Fail-closed on protection boundaries:** Never silently swallow errors on auth, privacy inspection, or vault operations. Log structured non-PII context (`request_id`, `tenant_id`, exception type) and reject with the documented error contract.
 - **Streaming resource lifecycle:** Defer `vault.get()` until the Upstream Provider confirms a streaming `200` SSE response, close the upstream stream if `vault.get()` fails, and attach idempotent cleanup (close upstream stream + delete vault entry) to both the stream generator `finally` block and `StreamingResponse` `BackgroundTask`.
