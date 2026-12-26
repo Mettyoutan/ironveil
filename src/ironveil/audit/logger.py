@@ -143,7 +143,7 @@ async def emit_audit_record(audit_logger: AuditLogger, event: AuditRecord) -> No
     try:
         await audit_logger.record(event)
     except Exception as exc:
-        logger.warning(
+        logger.error(
             "audit_record_persist_failed request_id=%s tenant_id=%s outcome=%s error=%s",
             event.request_id,
             event.tenant_id,

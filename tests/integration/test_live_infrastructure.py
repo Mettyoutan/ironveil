@@ -19,6 +19,7 @@ import asyncpg
 import pytest
 import redis.asyncio as redis
 from fastapi.testclient import TestClient
+from openai import OpenAI
 from pydantic import SecretStr
 
 from ironveil.app import create_app
@@ -33,15 +34,18 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from create_tenant import create_tenant  # noqa: E402
 from demo_cs_bank import (  # noqa: E402
-    SYNTHETIC_NIK_MALE as SYNTHETIC_NIK,
-)
-from demo_cs_bank import (  # noqa: E402
+    SYNTHETIC_HARD_NEGATIVE_ORDER_ID,
+    SYNTHETIC_NIK_FEMALE,
+    SYNTHETIC_NIK_MALE,
     SYNTHETIC_NPWP,
+    SYNTHETIC_PHONE_LOCAL,
+    SYNTHETIC_PHONE_PLUS62,
     SYNTHETIC_SECRET,
+    run_demo,
 )
-from demo_cs_bank import (  # noqa: E402
-    SYNTHETIC_PHONE_LOCAL as SYNTHETIC_PHONE,
-)
+
+SYNTHETIC_NIK = SYNTHETIC_NIK_MALE
+SYNTHETIC_PHONE = SYNTHETIC_PHONE_LOCAL
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("IRONVEIL_RUN_LIVE_INFRA_TESTS") != "1",
@@ -165,11 +169,13 @@ async def test_live_readiness_and_ram_only_redis_config() -> None:
     assert appendonly_cfg.get("appendonly") == "no"
 
 
-async def test_live_tenant_provisioning_audit_immutability_and_redis_vault_cleanup(
+async def _provision_live_tenant(
+    cfg: Settings,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cfg = _live_settings()
+    *,
+    prefix: str,
+) -> str:
     monkeypatch.setenv("DATABASE_URL", cfg.database_url.get_secret_value())
 
     from ironveil.config import get_settings
@@ -177,7 +183,7 @@ async def test_live_tenant_provisioning_audit_immutability_and_redis_vault_clean
     get_settings.cache_clear()
     try:
         await create_tenant(
-            name=f"Live Infra Smoke {uuid.uuid4().hex[:8]}",
+            name=f"{prefix} {uuid.uuid4().hex[:8]}",
             strict_block_secrets=False,
             monthly_token_budget=None,
         )
@@ -187,7 +193,20 @@ async def test_live_tenant_provisioning_audit_immutability_and_redis_vault_clean
     printed = capsys.readouterr().out
     match = re.search(r"SAVE THIS VIRTUAL KEY NOW[^\n]*\n\s+(iv_live_[A-Za-z0-9_-]+)", printed)
     assert match is not None, f"Expected Virtual Key in create_tenant output: {printed}"
-    virtual_key = match.group(1)
+    return match.group(1)
+
+
+async def test_live_tenant_provisioning_audit_immutability_and_redis_vault_cleanup(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _live_settings()
+    virtual_key = await _provision_live_tenant(
+        cfg,
+        capsys,
+        monkeypatch,
+        prefix="Live Infra Smoke",
+    )
 
     upstream = _EchoUpstream(cfg.redis_url)
     app = create_app(
@@ -301,5 +320,89 @@ async def test_live_tenant_provisioning_audit_immutability_and_redis_vault_clean
                 "DELETE FROM audit_logs WHERE request_id = $1",
                 uuid.UUID(non_stream_req_id),
             )
+    finally:
+        await conn.close()
+
+
+async def test_live_openai_sdk_cs_bank_demo_end_to_end(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _live_settings()
+    virtual_key = await _provision_live_tenant(
+        cfg,
+        capsys,
+        monkeypatch,
+        prefix="Live CS Bank Demo",
+    )
+
+    upstream = _EchoUpstream(cfg.redis_url)
+    app = create_app(
+        settings=cfg,
+        upstream_client=upstream,
+        privacy_engine=DefaultPrivacyEngine(),
+    )
+
+    with TestClient(app, base_url="http://ironveil.test") as http_client:
+        sdk_client = OpenAI(
+            base_url="http://ironveil.test/v1",
+            api_key=virtual_key,
+            http_client=http_client,
+        )
+        results = run_demo(sdk_client, model="gpt-4o-mini")
+
+    assert len(results) == 3
+    non_stream, streaming, secret_redaction = results
+
+    assert non_stream.entities_masked >= 3
+    assert SYNTHETIC_NIK_MALE in non_stream.content
+    assert SYNTHETIC_NPWP in non_stream.content
+    assert SYNTHETIC_PHONE_LOCAL in non_stream.content
+    assert SYNTHETIC_HARD_NEGATIVE_ORDER_ID in non_stream.content
+    assert "<IV_" not in non_stream.content
+
+    assert streaming.is_streaming is True
+    assert streaming.entities_masked >= 2
+    assert SYNTHETIC_NIK_FEMALE in streaming.content
+    assert SYNTHETIC_PHONE_PLUS62 in streaming.content
+    assert "<IV_" not in streaming.content
+
+    assert secret_redaction.entities_masked >= 1
+    assert secret_redaction.secrets_redacted == 1
+    assert SYNTHETIC_NIK_MALE in secret_redaction.content
+    assert SYNTHETIC_SECRET not in secret_redaction.content
+    assert "<REDACTED_SECRET_1>" in secret_redaction.content
+
+    # All 3 demo requests must have used live Redis vault in-flight and cleaned up afterward
+    assert len(upstream.observed_vault_keys_in_flight) == 3
+    redis_client = redis.from_url(cfg.redis_url, decode_responses=True)
+    try:
+        for idx, res in enumerate(results):
+            assert vault_key(res.request_id) in upstream.observed_vault_keys_in_flight[idx]
+            assert await redis_client.exists(vault_key(res.request_id)) == 0
+    finally:
+        await redis_client.aclose()
+
+    # All 3 demo requests must have non-Personal Data audit_logs rows in live Postgres
+    conn = await asyncpg.connect(dsn=cfg.database_url.get_secret_value())
+    try:
+        for res in results:
+            row = await conn.fetchrow(
+                "SELECT * FROM audit_logs WHERE request_id = $1",
+                uuid.UUID(res.request_id),
+            )
+            assert row is not None
+            assert row["outcome"] == "masked"
+            assert row["is_streaming"] is res.is_streaming
+            serialized = str(dict(row))
+            for forbidden in (
+                SYNTHETIC_NIK_MALE,
+                SYNTHETIC_NIK_FEMALE,
+                SYNTHETIC_NPWP,
+                SYNTHETIC_PHONE_LOCAL,
+                SYNTHETIC_PHONE_PLUS62,
+                SYNTHETIC_SECRET,
+            ):
+                assert forbidden not in serialized
     finally:
         await conn.close()

@@ -28,8 +28,16 @@ class PrivacyEngineUnavailableError(Exception):
 class SecretBlockedError(Exception):
     """Raised when a Secret is detected and strict_block_secrets is enabled (HTTP 400)."""
 
-    def __init__(self, message: str = SECRET_BLOCKED_MESSAGE) -> None:
+    def __init__(
+        self,
+        message: str = SECRET_BLOCKED_MESSAGE,
+        *,
+        entity_counts: Mapping[str, int] | None = None,
+        secrets_detected: int = 0,
+    ) -> None:
         super().__init__(message)
+        self.entity_counts: dict[str, int] = dict(entity_counts or {})
+        self.secrets_detected: int = secrets_detected
 
 
 @dataclass(frozen=True)
@@ -110,8 +118,6 @@ class DefaultPrivacyEngine:
             for span in spans:
                 parts.append(text[cursor : span.start])
                 if span.entity_type == SECRET_ENTITY_TYPE:
-                    if strict_block_secrets:
-                        raise SecretBlockedError()
                     marker = secret_to_marker.get(span.text)
                     if marker is None:
                         next_secret_idx = len(secret_to_marker) + 1
@@ -140,6 +146,12 @@ class DefaultPrivacyEngine:
         for message in masked_messages:
             if isinstance(message, dict):
                 _transform_message_content(message, sanitize_text)
+
+        if strict_block_secrets and secrets_redacted > 0:
+            raise SecretBlockedError(
+                entity_counts=entity_counts,
+                secrets_detected=secrets_redacted,
+            )
 
         return MaskResult(
             messages=masked_messages,

@@ -332,7 +332,9 @@ def test_audit_emits_blocked_secret_outcome_when_strict_block_enabled() -> None:
             headers={"Authorization": f"Bearer {vkey.raw}"},
             json={
                 "model": "gpt-4o-mini",
-                "messages": [{"role": "user", "content": f"Pakai {_SYNTHETIC_SECRET}"}],
+                "messages": [
+                    {"role": "user", "content": f"NIK {_SYNTHETIC_NIK} pakai {_SYNTHETIC_SECRET}"}
+                ],
             },
         )
 
@@ -343,7 +345,11 @@ def test_audit_emits_blocked_secret_outcome_when_strict_block_enabled() -> None:
     record = audit.records[0]
     assert record.tenant_id == tenant.id
     assert record.outcome == "blocked_secret"
-    assert _SYNTHETIC_SECRET not in _serialize_record(record)
+    assert record.entity_counts == {"NIK": 1}
+    assert record.secrets_redacted == 1
+    serialized = _serialize_record(record)
+    assert _SYNTHETIC_NIK not in serialized
+    assert _SYNTHETIC_SECRET not in serialized
 
 
 def test_audit_emits_upstream_error_outcome_for_non_streaming_failure() -> None:
@@ -453,7 +459,7 @@ def test_transient_audit_failure_does_not_fail_protected_response(
     )
 
     with (
-        caplog.at_level(logging.WARNING, logger="ironveil.audit"),
+        caplog.at_level(logging.ERROR, logger="ironveil.audit"),
         TestClient(app) as client,
     ):
         response = client.post(
@@ -469,6 +475,7 @@ def test_transient_audit_failure_does_not_fail_protected_response(
     assert response.status_code == 200
     assert _SYNTHETIC_NIK in response.text
     assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.ERROR
     log_message = caplog.records[0].getMessage()
     assert log_message
     assert "audit_record_persist_failed" in log_message

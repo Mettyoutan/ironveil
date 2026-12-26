@@ -97,10 +97,11 @@ async def test_emit_audit_record_swallows_persistence_error_and_logs_structured_
 ) -> None:
     record = _sample_record(outcome="masked")
 
-    with caplog.at_level(logging.WARNING, logger="ironveil.audit"):
+    with caplog.at_level(logging.ERROR, logger="ironveil.audit"):
         await emit_audit_record(_FailingAuditLogger(), record)
 
     assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.ERROR
     message = caplog.records[0].getMessage()
     assert "audit_record_persist_failed" in message
     assert str(record.request_id) in message

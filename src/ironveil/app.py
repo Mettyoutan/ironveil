@@ -378,7 +378,14 @@ def create_app(
                     request_id,
                     tenant.id,
                 )
-                await _record_audit("blocked_secret")
+                await _record_audit(
+                    "blocked_secret",
+                    mask=MaskResult(
+                        messages=[],
+                        entity_counts=exc.entity_counts,
+                        secrets_redacted=exc.secrets_detected,
+                    ),
+                )
                 return _error_response(
                     status_code=400,
                     code="secret_blocked",
