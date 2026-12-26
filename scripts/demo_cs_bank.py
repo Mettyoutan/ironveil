@@ -16,7 +16,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from openai import OpenAI
@@ -54,6 +54,24 @@ def _parse_int_header(value: str | None) -> int:
         return 0
 
 
+def _build_result(
+    *,
+    title: str,
+    is_streaming: bool,
+    headers: Mapping[str, str],
+    content: str,
+) -> DemoScenarioResult:
+    return DemoScenarioResult(
+        title=title,
+        is_streaming=is_streaming,
+        request_id=headers.get("X-IronVeil-Request-Id", ""),
+        entities_masked=_parse_int_header(headers.get("X-IronVeil-Entities-Masked")),
+        secrets_redacted=_parse_int_header(headers.get("X-IronVeil-Secrets-Redacted")),
+        overhead_ms=_parse_int_header(headers.get("X-IronVeil-Overhead-Ms")),
+        content=content,
+    )
+
+
 def _run_non_streaming_scenario(
     client: OpenAI,
     *,
@@ -68,13 +86,10 @@ def _run_non_streaming_scenario(
     headers = raw_response.headers
     completion = raw_response.parse()
     content = (completion.choices[0].message.content or "") if completion.choices else ""
-    return DemoScenarioResult(
+    return _build_result(
         title=title,
         is_streaming=False,
-        request_id=headers.get("X-IronVeil-Request-Id", ""),
-        entities_masked=_parse_int_header(headers.get("X-IronVeil-Entities-Masked")),
-        secrets_redacted=_parse_int_header(headers.get("X-IronVeil-Secrets-Redacted")),
-        overhead_ms=_parse_int_header(headers.get("X-IronVeil-Overhead-Ms")),
+        headers=headers,
         content=content,
     )
 
@@ -85,7 +100,6 @@ def _run_streaming_scenario(
     title: str,
     model: str,
     messages: list[ChatCompletionMessageParam],
-    on_token: Callable[[str], None] | None = None,
 ) -> DemoScenarioResult:
     parts: list[str] = []
     with client.chat.completions.with_streaming_response.create(
@@ -100,16 +114,11 @@ def _run_streaming_scenario(
             delta = chunk.choices[0].delta.content
             if delta:
                 parts.append(delta)
-                if on_token is not None:
-                    on_token(delta)
 
-    return DemoScenarioResult(
+    return _build_result(
         title=title,
         is_streaming=True,
-        request_id=headers.get("X-IronVeil-Request-Id", ""),
-        entities_masked=_parse_int_header(headers.get("X-IronVeil-Entities-Masked")),
-        secrets_redacted=_parse_int_header(headers.get("X-IronVeil-Secrets-Redacted")),
-        overhead_ms=_parse_int_header(headers.get("X-IronVeil-Overhead-Ms")),
+        headers=headers,
         content="".join(parts),
     )
 
@@ -118,7 +127,6 @@ def run_demo(
     client: OpenAI,
     *,
     model: str = "gpt-4o-mini",
-    on_stream_token: Callable[[str], None] | None = None,
 ) -> list[DemoScenarioResult]:
     """Run all three synthetic Indonesian CS Bank demo scenarios via the OpenAI SDK."""
     system_prompt: ChatCompletionMessageParam = {
@@ -148,7 +156,7 @@ def run_demo(
 
     streaming = _run_streaming_scenario(
         client,
-        title="2. Streaming SSE Masking & Split-Chunk Rehydration",
+        title="2. Streaming SSE Masking & Rehydration",
         model=model,
         messages=[
             system_prompt,
@@ -160,7 +168,6 @@ def run_demo(
                 ),
             },
         ],
-        on_token=on_stream_token,
     )
 
     secret_redaction = _run_non_streaming_scenario(
