@@ -5,10 +5,12 @@ from __future__ import annotations
 import copy
 import logging
 import re
+import threading
+import weakref
 from collections.abc import Callable, Mapping
-from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
-from typing import Any, Protocol
+from typing import Any, Protocol, Self
 
 from ironveil.privacy.deterministic import DeterministicIndonesianDetector
 from ironveil.privacy.ner_onnx import NeuralNerDetector
@@ -28,6 +30,12 @@ from ironveil.privacy.primitives import (
 from ironveil.privacy.secrets import SecretDetector
 
 logger = logging.getLogger("ironveil.privacy")
+
+DEFAULT_EXECUTOR_MAX_WORKERS = 4
+
+
+def _shutdown_executor_quietly(executor: ThreadPoolExecutor) -> None:
+    executor.shutdown(wait=False, cancel_futures=True)
 
 
 @dataclass(frozen=True)
@@ -59,6 +67,29 @@ class PrivacyEngine(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class _TextSegment:
+    container: dict[str, Any]
+    key: str
+    text: str
+
+
+def _extract_text_segments(messages: list[dict[str, Any]]) -> list[_TextSegment]:
+    """Extract all text segments from OpenAI messages[] in deterministic traversal order."""
+    segments: list[_TextSegment] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            segments.append(_TextSegment(container=message, key="content", text=content))
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    segments.append(_TextSegment(container=part, key="text", text=part["text"]))
+    return segments
+
+
 def _transform_message_content(
     message: dict[str, Any],
     transform: Callable[[str], str],
@@ -81,10 +112,62 @@ class DefaultPrivacyEngine:
         detector: DeterministicIndonesianDetector | None = None,
         secret_detector: SecretDetector | None = None,
         neural_detector: NeuralNerDetector | None = None,
+        *,
+        max_workers: int = DEFAULT_EXECUTOR_MAX_WORKERS,
     ) -> None:
+        if max_workers < 2:
+            raise ValueError("max_workers must be at least 2.")
         self._detector = detector or DeterministicIndonesianDetector()
         self._secret_detector = secret_detector or SecretDetector()
         self._neural_detector = neural_detector
+        self._max_workers = max_workers
+        self._executor_lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = None
+        self._executor_finalizer: weakref.finalize | None = None
+        self._closed = False
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Shut down the owned thread-pool executor cleanly (idempotent)."""
+        with self._executor_lock:
+            self._closed = True
+            executor = self._executor
+            self._executor = None
+            finalizer = self._executor_finalizer
+            self._executor_finalizer = None
+
+        if finalizer is not None:
+            finalizer.detach()
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+    def _acquire_executor(self) -> tuple[ThreadPoolExecutor, bool]:
+        with self._executor_lock:
+            if self._closed:
+                return (
+                    ThreadPoolExecutor(
+                        max_workers=self._max_workers,
+                        thread_name_prefix="ironveil-privacy-fallback",
+                    ),
+                    True,
+                )
+            if self._executor is None:
+                executor = ThreadPoolExecutor(
+                    max_workers=self._max_workers,
+                    thread_name_prefix="ironveil-privacy",
+                )
+                self._executor = executor
+                self._executor_finalizer = weakref.finalize(
+                    self,
+                    _shutdown_executor_quietly,
+                    executor,
+                )
+            return self._executor, False
 
     def is_ready(self) -> bool:
         """Return True when Layer 1 and any configured Layer 2 Neural NER detector are ready."""
@@ -120,6 +203,47 @@ class DefaultPrivacyEngine:
             for span in raw_spans
         ]
 
+    def _detect_segments(self, segments: list[_TextSegment]) -> list[list[DetectedSpan]]:
+        spans_by_segment: list[list[DetectedSpan]] = [[] for _ in segments]
+        non_empty = [(idx, seg.text) for idx, seg in enumerate(segments) if seg.text]
+        if not non_empty:
+            return spans_by_segment
+
+        if self._neural_detector is None:
+            for idx, text in non_empty:
+                spans_by_segment[idx] = self._detect_layer1(text)
+            return spans_by_segment
+
+        executor, ephemeral = self._acquire_executor()
+        try:
+            submitted: list[tuple[int, Future[list[DetectedSpan]], Future[list[DetectedSpan]]]] = []
+            all_futures: list[Future[list[DetectedSpan]]] = []
+            for idx, text in non_empty:
+                layer1_future = executor.submit(self._detect_layer1, text)
+                layer2_future = executor.submit(self._detect_neural, text)
+                submitted.append((idx, layer1_future, layer2_future))
+                all_futures.extend((layer1_future, layer2_future))
+
+            done, not_done = wait(all_futures, return_when=FIRST_EXCEPTION)
+            for future in done:
+                exc = future.exception()
+                if exc is not None:
+                    for pending in not_done:
+                        pending.cancel()
+                    raise exc
+
+            for idx, layer1_future, layer2_future in submitted:
+                spans_by_segment[idx] = [*layer1_future.result(), *layer2_future.result()]
+        except BaseException:
+            if ephemeral:
+                executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            if ephemeral:
+                executor.shutdown(wait=True)
+
+        return spans_by_segment
+
     def mask_messages(
         self,
         messages: list[dict[str, Any]],
@@ -130,6 +254,9 @@ class DefaultPrivacyEngine:
             raise PrivacyEngineUnavailableError("Layer 2 Neural NER detector is not ready.")
 
         masked_messages = copy.deepcopy(messages)
+        segments = _extract_text_segments(masked_messages)
+        spans_by_segment = self._detect_segments(segments)
+
         value_to_placeholder: dict[tuple[str, str], str] = {}
         placeholder_to_value: dict[str, str] = {}
         secret_to_marker: dict[str, str] = {}
@@ -139,89 +266,51 @@ class DefaultPrivacyEngine:
         total_masked = 0
         secrets_redacted = 0
 
-        def _detect_all(text: str, executor: ThreadPoolExecutor | None) -> list[DetectedSpan]:
-            if not text:
-                return []
-            if executor is None:
-                return self._detect_layer1(text)
-            layer1_future = executor.submit(self._detect_layer1, text)
-            layer2_future = executor.submit(self._detect_neural, text)
-            done, _ = wait(
-                (layer1_future, layer2_future),
-                return_when=FIRST_EXCEPTION,
-            )
-            for future in done:
-                exc = future.exception()
-                if exc is not None:
-                    raise exc
-            return [*layer1_future.result(), *layer2_future.result()]
+        for seg, all_spans in zip(segments, spans_by_segment, strict=True):
+            if not all_spans:
+                continue
 
-        def _run_masking(executor: ThreadPoolExecutor | None) -> None:
-            nonlocal total_masked, secrets_redacted
+            spans = resolve_overlaps(all_spans)
+            text = seg.text
+            parts: list[str] = []
+            cursor = 0
+            for span in spans:
+                parts.append(text[cursor : span.start])
+                if span.entity_type == SECRET_ENTITY_TYPE:
+                    replacement = secret_to_marker.get(span.text)
+                    if replacement is None:
+                        next_secret_idx = len(secret_to_marker) + 1
+                        replacement = format_secret_marker(next_secret_idx)
+                        secret_to_marker[span.text] = replacement
+                    secrets_redacted += 1
+                else:
+                    key = (span.entity_type, span.text)
+                    replacement = value_to_placeholder.get(key)
+                    if replacement is None:
+                        next_index = type_indices.get(span.entity_type, 0) + 1
+                        type_indices[span.entity_type] = next_index
+                        replacement = format_placeholder(span.entity_type, next_index)
+                        value_to_placeholder[key] = replacement
+                        placeholder_to_value[replacement] = span.text
 
-            def sanitize_text(text: str) -> str:
-                nonlocal total_masked, secrets_redacted
-                all_spans = _detect_all(text, executor)
-                if not all_spans:
-                    return text
+                    entity_counts[span.entity_type] = entity_counts.get(span.entity_type, 0) + 1
+                    total_masked += 1
 
-                spans = resolve_overlaps(all_spans)
-
-                parts: list[str] = []
-                cursor = 0
-                for span in spans:
-                    parts.append(text[cursor : span.start])
-                    if span.entity_type == SECRET_ENTITY_TYPE:
-                        replacement = secret_to_marker.get(span.text)
-                        if replacement is None:
-                            next_secret_idx = len(secret_to_marker) + 1
-                            replacement = format_secret_marker(next_secret_idx)
-                            secret_to_marker[span.text] = replacement
-                        secrets_redacted += 1
-                    else:
-                        key = (span.entity_type, span.text)
-                        replacement = value_to_placeholder.get(key)
-                        if replacement is None:
-                            next_index = type_indices.get(span.entity_type, 0) + 1
-                            type_indices[span.entity_type] = next_index
-                            replacement = format_placeholder(span.entity_type, next_index)
-                            value_to_placeholder[key] = replacement
-                            placeholder_to_value[replacement] = span.text
-
-                        entity_counts[span.entity_type] = entity_counts.get(span.entity_type, 0) + 1
-                        total_masked += 1
-
-                    masked_spans.append(
-                        MaskedSpan(
-                            entity_type=span.entity_type,
-                            source=span.source,
-                            start=span.start,
-                            end=span.end,
-                            score=span.score,
-                            placeholder=replacement,
-                        )
+                masked_spans.append(
+                    MaskedSpan(
+                        entity_type=span.entity_type,
+                        source=span.source,
+                        start=span.start,
+                        end=span.end,
+                        score=span.score,
+                        placeholder=replacement,
                     )
-                    parts.append(replacement)
-                    cursor = span.end
+                )
+                parts.append(replacement)
+                cursor = span.end
 
-                parts.append(text[cursor:])
-                return "".join(parts)
-
-            for message in masked_messages:
-                if isinstance(message, dict):
-                    _transform_message_content(message, sanitize_text)
-
-        if self._neural_detector is not None:
-            executor = ThreadPoolExecutor(max_workers=2)
-            try:
-                _run_masking(executor)
-            except BaseException:
-                executor.shutdown(wait=False, cancel_futures=True)
-                raise
-            else:
-                executor.shutdown(wait=True)
-        else:
-            _run_masking(None)
+            parts.append(text[cursor:])
+            seg.container[seg.key] = "".join(parts)
 
         if strict_block_secrets and secrets_redacted > 0:
             raise SecretBlockedError(

@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 import logging
 import threading
+import time
+from typing import Any
 
 import pytest
 
@@ -240,3 +242,151 @@ def test_unready_neural_detector_fails_closed_in_mask_messages() -> None:
 
     with pytest.raises(PrivacyEngineUnavailableError):
         engine.mask_messages([{"role": "user", "content": "Halo Budi Santoso."}])
+
+
+def test_parallel_detection_surfaces_exception_without_waiting_for_slow_peer() -> None:
+    release_slow_layer = threading.Event()
+
+    class SlowDeterministicDetector(DeterministicIndonesianDetector):
+        def detect(self, text: str) -> list[DetectedSpan]:
+            release_slow_layer.wait(timeout=5.0)
+            return super().detect(text)
+
+    engine = DefaultPrivacyEngine(
+        detector=SlowDeterministicDetector(),
+        neural_detector=FakeNeuralNerDetector(error=RuntimeError("fast failure")),
+    )
+
+    t0 = time.perf_counter()
+    try:
+        with pytest.raises(PrivacyEngineUnavailableError):
+            engine.mask_messages([{"role": "user", "content": "Halo Budi Santoso."}])
+        elapsed = time.perf_counter() - t0
+    finally:
+        release_slow_layer.set()
+
+    assert elapsed < 1.0
+
+
+def test_default_privacy_engine_reuses_bounded_executor_and_supports_close_fallback() -> None:
+    observed_threads: list[set[int]] = []
+
+    def record_thread(text: str) -> list[DetectedSpan]:
+        observed_threads[-1].add(threading.get_ident())
+        idx = text.find("Budi Santoso")
+        if idx == -1:
+            return []
+        return [
+            DetectedSpan(
+                entity_type="PERSON",
+                start=idx,
+                end=idx + len("Budi Santoso"),
+                score=0.9,
+                text="Budi Santoso",
+                source="neural_ner",
+            )
+        ]
+
+    engine = DefaultPrivacyEngine(
+        detector=DeterministicIndonesianDetector(),
+        neural_detector=FakeNeuralNerDetector(spans_fn=record_thread),
+        max_workers=2,
+    )
+
+    for _ in range(4):
+        observed_threads.append(set())
+        result = engine.mask_messages([{"role": "user", "content": "Halo Budi Santoso."}])
+        assert result.messages[0]["content"] == "Halo <IV_PERSON_1>."
+
+    all_threads = set().union(*observed_threads)
+    assert 1 <= len(all_threads) <= 2
+
+    # Idempotent shutdown
+    engine.close()
+    engine.close()
+
+    # Safe standalone fallback after close()
+    observed_threads.append(set())
+    after_close = engine.mask_messages([{"role": "user", "content": "Halo Budi Santoso."}])
+    assert after_close.messages[0]["content"] == "Halo <IV_PERSON_1>."
+    assert after_close.mapping == {"<IV_PERSON_1>": "Budi Santoso"}
+
+
+def test_multi_turn_segment_scanning_avoids_barriers_with_deterministic_placeholders() -> None:
+    turn2_done = threading.Event()
+    entities = {
+        "Budi Santoso": "PERSON",
+        "Siti Rahayu": "PERSON",
+        "Jl. Sudirman No. 45, Jakarta Selatan": "ADDRESS",
+    }
+
+    def out_of_order_neural(text: str) -> list[DetectedSpan]:
+        if "Turn 1" in text:
+            # Must not deadlock: Turn 2 must be able to run without waiting on Turn 1.
+            assert turn2_done.wait(timeout=2.0), "Turn 2 was blocked by a per-message barrier"
+        spans: list[DetectedSpan] = []
+        for phrase, entity_type in entities.items():
+            idx = text.find(phrase)
+            if idx != -1:
+                spans.append(
+                    DetectedSpan(
+                        entity_type=entity_type,
+                        start=idx,
+                        end=idx + len(phrase),
+                        score=0.92,
+                        text=phrase,
+                        source="neural_ner",
+                    )
+                )
+        if "Turn 2" in text:
+            turn2_done.set()
+        return spans
+
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": "Turn 1: nasabah Budi Santoso NIK 3273011508950001."},
+        {"role": "user", "content": "Turn 2: istri Siti Rahayu NIK 3174015508950002."},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "Turn 3a: kirim ke Budi Santoso."},
+                {
+                    "type": "text",
+                    "text": "Turn 3b: alamat Jl. Sudirman No. 45, Jakarta Selatan.",
+                },
+            ],
+        },
+    ]
+
+    with DefaultPrivacyEngine(
+        detector=DeterministicIndonesianDetector(),
+        neural_detector=FakeNeuralNerDetector(spans_fn=out_of_order_neural),
+        max_workers=4,
+    ) as engine:
+        result = engine.mask_messages(messages)
+
+    assert result.messages == [
+        {"role": "system", "content": "Turn 1: nasabah <IV_PERSON_1> NIK <IV_NIK_1>."},
+        {"role": "user", "content": "Turn 2: istri <IV_PERSON_2> NIK <IV_NIK_2>."},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "Turn 3a: kirim ke <IV_PERSON_1>."},
+                {"type": "text", "text": "Turn 3b: alamat <IV_ADDRESS_1>."},
+            ],
+        },
+    ]
+    assert result.mapping == {
+        "<IV_PERSON_1>": "Budi Santoso",
+        "<IV_NIK_1>": "3273011508950001",
+        "<IV_PERSON_2>": "Siti Rahayu",
+        "<IV_NIK_2>": "3174015508950002",
+        "<IV_ADDRESS_1>": "Jl. Sudirman No. 45, Jakarta Selatan",
+    }
+    assert [span.placeholder for span in result.spans] == [
+        "<IV_PERSON_1>",
+        "<IV_NIK_1>",
+        "<IV_PERSON_2>",
+        "<IV_NIK_2>",
+        "<IV_PERSON_1>",
+        "<IV_ADDRESS_1>",
+    ]

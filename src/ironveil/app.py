@@ -113,6 +113,7 @@ def create_app(
         pg_pool: asyncpg.Pool | None = None
         redis_client: redis.Redis | None = None
         created_upstream: UpstreamClient | None = None
+        created_privacy_engine: DefaultPrivacyEngine | None = None
 
         if privacy_engine is not None:
             active_privacy_engine = privacy_engine
@@ -123,9 +124,11 @@ def create_app(
                 model_path=cfg.ner_onnx_model_path,
                 threshold=cfg.ner_onnx_threshold,
             )
-            active_privacy_engine = DefaultPrivacyEngine(neural_detector=neural_detector)
+            created_privacy_engine = DefaultPrivacyEngine(neural_detector=neural_detector)
+            active_privacy_engine = created_privacy_engine
         else:
-            active_privacy_engine = DefaultPrivacyEngine()
+            created_privacy_engine = DefaultPrivacyEngine()
+            active_privacy_engine = created_privacy_engine
         instance.state.privacy_engine = active_privacy_engine
 
         async def check_privacy_engine() -> bool:
@@ -208,6 +211,8 @@ def create_app(
         try:
             yield
         finally:
+            if created_privacy_engine is not None:
+                await asyncio.to_thread(created_privacy_engine.close)
             if created_upstream is not None:
                 await created_upstream.aclose()
             if redis_client is not None:

@@ -7,13 +7,15 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
+import ironveil.app as app_module
 from ironveil.app import create_app
 from ironveil.audit import InMemoryAuditLogger
 from ironveil.auth import InMemoryTenantRepository, Tenant, VirtualKey, generate_virtual_key
 from ironveil.config import Settings
-from ironveil.privacy import DefaultPrivacyEngine, GlinerOnnxDetector
+from ironveil.privacy import DefaultPrivacyEngine, FakeNeuralNerDetector, GlinerOnnxDetector
 from ironveil.upstream import FakeUpstream, UpstreamResponse
 from ironveil.vault import InMemoryVault
 
@@ -200,3 +202,62 @@ def test_inference_error_fails_closed_and_marks_ready_unavailable() -> None:
         "status": "not_ready",
         "checks": {"postgres": "ok", "redis": "ok", "privacy_engine": "unavailable"},
     }
+
+
+def test_lifespan_teardown_closes_owned_privacy_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant, vkey = _make_tenant()
+    upstream = FakeUpstream(
+        response=UpstreamResponse(status_code=200, payload=_sample_completion("Halo <IV_PERSON_1>"))
+    )
+    vault = InMemoryVault()
+    audit = InMemoryAuditLogger()
+
+    async def ok() -> bool:
+        return True
+
+    monkeypatch.setattr(
+        app_module,
+        "GlinerOnnxDetector",
+        lambda **_kwargs: FakeNeuralNerDetector(entities={"Budi Santoso": "PERSON"}),
+    )
+
+    app = create_app(
+        settings=Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            ner_onnx_enabled=True,
+            readiness_timeout_seconds=1.0,
+        ),
+        readiness_checks={"postgres": ok, "redis": ok},
+        tenant_repository=InMemoryTenantRepository([tenant]),
+        upstream_client=upstream,
+        ephemeral_vault=vault,
+        audit_logger=audit,
+    )
+
+    close_calls = 0
+    with TestClient(app) as client:
+        engine = app.state.privacy_engine
+        assert isinstance(engine, DefaultPrivacyEngine)
+        original_close = engine.close
+
+        def _spy_close() -> None:
+            nonlocal close_calls
+            close_calls += 1
+            original_close()
+
+        monkeypatch.setattr(engine, "close", _spy_close)
+
+        resp = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {vkey.raw}"},
+            json={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "Nama saya Budi Santoso."}],
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["choices"][0]["message"]["content"] == "Halo Budi Santoso"
+
+    assert close_calls == 1

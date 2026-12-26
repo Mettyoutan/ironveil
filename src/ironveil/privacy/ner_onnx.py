@@ -132,32 +132,34 @@ class GlinerOnnxDetector:
             )
 
     def is_ready(self) -> bool:
-        return self._model is not None and self._error_type is None
+        with self._lock:
+            return self._model is not None and self._error_type is None
 
     def detect(self, text: str) -> list[DetectedSpan]:
-        if not self.is_ready() or self._model is None:
-            raise PrivacyEngineUnavailableError(
-                f"GLiNER ONNX detector is unavailable ({self._error_type or 'uninitialized'})."
-            )
-        if not text:
-            return []
+        with self._lock:
+            if self._model is None or self._error_type is not None:
+                raise PrivacyEngineUnavailableError(
+                    f"GLiNER ONNX detector is unavailable ({self._error_type or 'uninitialized'})."
+                )
+            if not text:
+                return []
 
-        try:
-            with self._lock:
+            try:
                 raw_entities = self._model.predict_entities(
                     text,
                     list(_GLINER_QUERY_LABELS),
                     threshold=self._threshold,
                 )
-        except PrivacyEngineUnavailableError as exc:
-            self._error_type = type(exc).__name__
-            raise
-        except Exception as exc:
-            self._error_type = type(exc).__name__
-            logger.warning("gliner_onnx_inference_failed error=%s", self._error_type)
-            raise PrivacyEngineUnavailableError(
-                f"GLiNER ONNX inference failed: {self._error_type}"
-            ) from exc
+            except PrivacyEngineUnavailableError as exc:
+                self._error_type = type(exc).__name__
+                raise
+            except Exception as exc:
+                error_type = type(exc).__name__
+                self._error_type = error_type
+                logger.warning("gliner_onnx_inference_failed error=%s", error_type)
+                raise PrivacyEngineUnavailableError(
+                    f"GLiNER ONNX inference failed: {error_type}"
+                ) from exc
 
         spans: list[DetectedSpan] = []
         text_len = len(text)

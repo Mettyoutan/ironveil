@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -193,4 +195,59 @@ def test_gliner_onnx_detector_marks_unready_and_raises_on_inference_error() -> N
     assert detector.is_ready() is True
     with pytest.raises(PrivacyEngineUnavailableError):
         detector.detect("Halo Budi Santoso.")
+    assert detector.is_ready() is False
+
+
+def test_gliner_onnx_detector_guards_readiness_and_error_state_under_lock() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    predict_calls = 0
+
+    class _BlockingCrashingGlinerModel:
+        def predict_entities(
+            self,
+            text: str,
+            labels: Sequence[str],
+            *,
+            threshold: float = 0.5,
+        ) -> list[dict[str, Any]]:
+            nonlocal predict_calls
+            predict_calls += 1
+            entered.set()
+            release.wait(timeout=2.0)
+            raise RuntimeError("ort concurrent crash")
+
+    detector = GlinerOnnxDetector(model_loader=lambda *_args: _BlockingCrashingGlinerModel())
+
+    errors: list[Exception] = []
+    ready_results: list[bool] = []
+
+    def _run_detect(text: str) -> None:
+        try:
+            detector.detect(text)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _run_ready() -> None:
+        ready_results.append(detector.is_ready())
+
+    t1 = threading.Thread(target=_run_detect, args=("Halo Budi Santoso.",))
+    t1.start()
+    assert entered.wait(timeout=2.0)
+
+    t2 = threading.Thread(target=_run_detect, args=("Halo Siti Rahayu.",))
+    t3 = threading.Thread(target=_run_ready)
+    t2.start()
+    t3.start()
+    time.sleep(0.05)
+
+    release.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    t3.join(timeout=2.0)
+
+    assert predict_calls == 1
+    assert len(errors) == 2
+    assert all(isinstance(err, PrivacyEngineUnavailableError) for err in errors)
+    assert ready_results == [False]
     assert detector.is_ready() is False
