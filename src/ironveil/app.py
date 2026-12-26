@@ -21,18 +21,14 @@ from ironveil.audit import AuditLogger, PostgresAuditLogger
 from ironveil.auth import PostgresTenantRepository, TenantAuthenticator, TenantRepository
 from ironveil.config import Settings, get_settings
 from ironveil.inspector import (
-    InspectorValidationError,
-    build_inspect_response,
-    parse_inspect_request,
+    InspectorErrorOutcome,
+    InspectorService,
     render_inspector_html,
 )
 from ironveil.privacy import (
     DefaultPrivacyEngine,
     GlinerOnnxDetector,
-    MaskResult,
     PrivacyEngine,
-    PrivacyEngineUnavailableError,
-    SecretBlockedError,
 )
 from ironveil.proxy import ProxyErrorOutcome, ProxyStreamOutcome, RequestProxy
 from ironveil.upstream import OpenAICompatibleUpstream, UpstreamClient
@@ -204,6 +200,10 @@ def create_app(
             audit_logger=instance.state.audit_logger,
             privacy_timeout_seconds=cfg.privacy_timeout_seconds,
         )
+        instance.state.inspector_service = InspectorService(
+            privacy_engine=active_privacy_engine,
+            privacy_timeout_seconds=cfg.privacy_timeout_seconds,
+        )
 
         try:
             yield
@@ -275,43 +275,6 @@ def create_app(
             "checks": details,
         }
         return JSONResponse(status_code=status_code, content=body)
-
-    async def _run_privacy_inspection(
-        messages: list[dict[str, Any]],
-        *,
-        strict_block_secrets: bool,
-        request_id: str,
-        log_prefix: str = "",
-    ) -> MaskResult | Response:
-        engine: PrivacyEngine = app.state.privacy_engine
-        try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(
-                    engine.mask_messages,
-                    messages,
-                    strict_block_secrets=strict_block_secrets,
-                ),
-                timeout=cfg.privacy_timeout_seconds,
-            )
-        except SecretBlockedError as exc:
-            logger.info("%ssecret_blocked request_id=%s", log_prefix, request_id)
-            return _error_response(
-                status_code=400,
-                code="secret_blocked",
-                message=str(exc),
-            )
-        except (TimeoutError, PrivacyEngineUnavailableError, Exception) as exc:
-            logger.warning(
-                "%sprivacy_engine_failed request_id=%s error=%s",
-                log_prefix,
-                request_id,
-                type(exc).__name__,
-            )
-            return _error_response(
-                status_code=503,
-                code="privacy_engine_unavailable",
-                message="Privacy inspection unavailable; request rejected (fail-closed).",
-            )
 
     @app.post("/v1/chat/completions")
     async def chat_completions(
@@ -403,7 +366,6 @@ def create_app(
         @app.post("/inspector/inspect")
         async def inspector_inspect(request: Request) -> Response:
             """Inspect text via PrivacyEngine with zero upstream/vault/audit side effects."""
-            request_id: str = request.state.request_id
             try:
                 payload = await request.json()
             except ValueError:
@@ -413,31 +375,18 @@ def create_app(
                     message="Request body must be valid JSON.",
                 )
 
-            try:
-                inspect_req = parse_inspect_request(payload)
-            except InspectorValidationError as exc:
+            inspector_service: InspectorService = app.state.inspector_service
+            outcome = await inspector_service.inspect(
+                payload,
+                request_id=request.state.request_id,
+            )
+            if isinstance(outcome, InspectorErrorOutcome):
                 return _error_response(
-                    status_code=400,
-                    code="invalid_request_error",
-                    message=str(exc),
+                    status_code=outcome.status_code,
+                    code=outcome.code,
+                    message=outcome.message,
                 )
-
-            inspect_started = time.perf_counter()
-            inspection = await _run_privacy_inspection(
-                [{"role": "user", "content": inspect_req.text}],
-                strict_block_secrets=inspect_req.strict_block_secrets,
-                request_id=request_id,
-                log_prefix="inspector_",
-            )
-            if isinstance(inspection, Response):
-                return inspection
-            mask_result = inspection
-
-            inspection_ms = (time.perf_counter() - inspect_started) * 1000
-            return JSONResponse(
-                status_code=200,
-                content=build_inspect_response(mask_result, inspection_ms=inspection_ms),
-            )
+            return JSONResponse(status_code=outcome.status_code, content=outcome.payload)
 
     return app
 

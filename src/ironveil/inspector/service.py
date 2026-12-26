@@ -2,10 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import time
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from ironveil.privacy import MaskResult
+from ironveil.privacy import (
+    MaskResult,
+    PrivacyEngine,
+    PrivacyEngineUnavailableError,
+    SecretBlockedError,
+)
+
+logger = logging.getLogger("ironveil")
 
 
 class InspectorValidationError(ValueError):
@@ -47,7 +58,7 @@ INSPECTOR_PRESETS: tuple[InspectorPreset, ...] = (
     InspectorPreset(
         id="leaked_secret",
         label="Leaked Secret (Redaction)",
-        description="Prompt pengembang yang tidak sengaja menyertakan API key sintetis.",
+        description="Prompt pengembang yang tidak sengaja menyertakan Secret sintetis.",
         text=(
             "Tolong bantu debug request ke gateway menggunakan token "
             "sk-proj-syntheticDemoKey1234567890abcdef untuk nasabah Siti Rahma "
@@ -110,3 +121,88 @@ def build_inspect_response(
         "secrets_redacted": mask_result.secrets_redacted,
         "inspection_ms": round(max(0.0, inspection_ms), 2),
     }
+
+
+@dataclass(frozen=True)
+class InspectorJsonOutcome:
+    """Successful JSON response produced by InspectorService."""
+
+    status_code: int
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class InspectorErrorOutcome:
+    """Domain error translated by the HTTP adapter into an OpenAI-compatible error."""
+
+    status_code: int
+    code: str
+    message: str
+
+
+InspectorOutcome = InspectorJsonOutcome | InspectorErrorOutcome
+
+
+class InspectorService:
+    """Deep Live Redaction Inspector using only a PrivacyEngine adapter."""
+
+    def __init__(
+        self,
+        *,
+        privacy_engine: PrivacyEngine,
+        privacy_timeout_seconds: float = 5.0,
+    ) -> None:
+        self._privacy_engine = privacy_engine
+        self._privacy_timeout_seconds = privacy_timeout_seconds
+
+    async def inspect(
+        self,
+        payload: Any,
+        *,
+        request_id: str | None = None,
+    ) -> InspectorOutcome:
+        """Validate, inspect, time, and assemble a Live Redaction Inspector response."""
+        active_request_id = request_id or str(uuid.uuid4())
+        try:
+            inspect_req = parse_inspect_request(payload)
+        except InspectorValidationError as exc:
+            return InspectorErrorOutcome(
+                status_code=400,
+                code="invalid_request_error",
+                message=str(exc),
+            )
+
+        inspect_started = time.perf_counter()
+        try:
+            mask_result = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._privacy_engine.mask_messages,
+                    [{"role": "user", "content": inspect_req.text}],
+                    strict_block_secrets=inspect_req.strict_block_secrets,
+                ),
+                timeout=self._privacy_timeout_seconds,
+            )
+        except SecretBlockedError as exc:
+            logger.info("inspector_secret_blocked request_id=%s", active_request_id)
+            return InspectorErrorOutcome(
+                status_code=400,
+                code="secret_blocked",
+                message=str(exc),
+            )
+        except (TimeoutError, PrivacyEngineUnavailableError, Exception) as exc:
+            logger.warning(
+                "inspector_privacy_engine_failed request_id=%s error=%s",
+                active_request_id,
+                type(exc).__name__,
+            )
+            return InspectorErrorOutcome(
+                status_code=503,
+                code="privacy_engine_unavailable",
+                message="Privacy inspection unavailable; request rejected (fail-closed).",
+            )
+
+        inspection_ms = (time.perf_counter() - inspect_started) * 1000
+        return InspectorJsonOutcome(
+            status_code=200,
+            payload=build_inspect_response(mask_result, inspection_ms=inspection_ms),
+        )
