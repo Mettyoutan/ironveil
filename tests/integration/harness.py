@@ -15,7 +15,7 @@ from typing import Any
 
 from fastapi import FastAPI
 
-from ironveil.app import ReadinessCheck, create_app
+from ironveil.app import create_app
 from ironveil.audit import AuditLogger, AuditRecord, InMemoryAuditLogger
 from ironveil.auth import (
     InMemoryTenantRepository,
@@ -162,14 +162,17 @@ class EchoUpstream:
         self._on_request = on_request
         self.received_payloads: list[dict[str, Any]] = []
 
-    async def chat_completions(self, payload: Mapping[str, Any]) -> UpstreamResponse:
+    async def _record_and_extract(self, payload: Mapping[str, Any]) -> tuple[str, str]:
         captured = dict(payload)
         self.received_payloads.append(captured)
         if self._on_request is not None:
             await self._on_request(captured)
-
         last_user = str(captured["messages"][-1]["content"])
         model = str(captured.get("model", "gpt-4o-mini"))
+        return model, last_user
+
+    async def chat_completions(self, payload: Mapping[str, Any]) -> UpstreamResponse:
+        model, last_user = await self._record_and_extract(payload)
         return UpstreamResponse(
             status_code=200,
             payload=sample_completion(
@@ -183,13 +186,7 @@ class EchoUpstream:
         self,
         payload: Mapping[str, Any],
     ) -> UpstreamStream | UpstreamResponse:
-        captured = dict(payload)
-        self.received_payloads.append(captured)
-        if self._on_request is not None:
-            await self._on_request(captured)
-
-        model = str(captured.get("model", "gpt-4o-mini"))
-        last_user = str(captured["messages"][-1]["content"])
+        model, last_user = await self._record_and_extract(payload)
         echo_text = f"{self._stream_prefix}{last_user}"
         pieces = [
             echo_text[i : i + self._stream_chunk_size]
@@ -239,7 +236,6 @@ def build_test_app(
     inspector_enabled: bool = False,
     privacy_timeout_seconds: float = 5.0,
     readiness_timeout_seconds: float = 0.1,
-    readiness_checks: dict[str, ReadinessCheck] | None = None,
     tenant_repository: TenantRepository | None = None,
     upstream: UpstreamClient | None = None,
     vault: EphemeralVault | None = None,
@@ -258,11 +254,6 @@ def build_test_app(
         inspector_enabled=inspector_enabled,
         readiness_timeout_seconds=readiness_timeout_seconds,
         privacy_timeout_seconds=privacy_timeout_seconds,
-    )
-    active_checks: dict[str, ReadinessCheck] = (
-        readiness_checks
-        if readiness_checks is not None
-        else {"postgres": _ok_readiness_check, "redis": _ok_readiness_check}
     )
     active_repo: TenantRepository = (
         tenant_repository if tenant_repository is not None else InMemoryTenantRepository([tenant])
@@ -290,7 +281,7 @@ def build_test_app(
 
     app = create_app(
         settings=active_settings,
-        readiness_checks=active_checks,
+        readiness_checks={"postgres": _ok_readiness_check, "redis": _ok_readiness_check},
         tenant_repository=active_repo,
         upstream_client=active_upstream,
         ephemeral_vault=active_vault,
