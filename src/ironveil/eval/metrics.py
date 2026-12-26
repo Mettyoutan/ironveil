@@ -44,11 +44,20 @@ class EntityMetrics:
 
 @dataclass(frozen=True)
 class AggregateMetrics:
-    """Micro or macro aggregate Precision, Recall, and F1."""
+    """Micro aggregate Precision, Recall, and F1 with total span counts."""
 
     tp: int
     fp: int
     fn: int
+    precision: float
+    recall: float
+    f1: float
+
+
+@dataclass(frozen=True)
+class MacroMetrics:
+    """Macro-averaged Precision, Recall, and F1 across entity types."""
+
     precision: float
     recall: float
     f1: float
@@ -77,7 +86,7 @@ class BenchmarkReport:
     hard_negative_fpr: float
     per_entity: dict[str, EntityMetrics]
     micro: AggregateMetrics
-    macro: AggregateMetrics
+    macro: MacroMetrics
     latency: LatencyStats
 
 
@@ -184,10 +193,7 @@ def evaluate_predictions(
         macro_f1 = sum(m.f1 for m in per_entity.values()) / entity_count
     else:
         macro_p = macro_r = macro_f1 = 0.0
-    macro = AggregateMetrics(
-        tp=total_tp,
-        fp=total_fp,
-        fn=total_fn,
+    macro = MacroMetrics(
         precision=macro_p,
         recall=macro_r,
         f1=macro_f1,
@@ -215,6 +221,17 @@ def evaluate_predictions(
     )
 
 
+def _counts_prf_dict(metrics: EntityMetrics | AggregateMetrics) -> dict[str, Any]:
+    return {
+        "tp": metrics.tp,
+        "fp": metrics.fp,
+        "fn": metrics.fn,
+        "precision": round(metrics.precision, 6),
+        "recall": round(metrics.recall, 6),
+        "f1": round(metrics.f1, 6),
+    }
+
+
 def report_to_dict(report: BenchmarkReport) -> dict[str, Any]:
     """Serialize a BenchmarkReport into a JSON-compatible dictionary."""
     return {
@@ -223,29 +240,14 @@ def report_to_dict(report: BenchmarkReport) -> dict[str, Any]:
         "hard_negative_samples": report.hard_negative_samples,
         "hard_negative_false_positives": report.hard_negative_false_positives,
         "hard_negative_fpr": round(report.hard_negative_fpr, 6),
-        "micro": {
-            "tp": report.micro.tp,
-            "fp": report.micro.fp,
-            "fn": report.micro.fn,
-            "precision": round(report.micro.precision, 6),
-            "recall": round(report.micro.recall, 6),
-            "f1": round(report.micro.f1, 6),
-        },
+        "micro": _counts_prf_dict(report.micro),
         "macro": {
             "precision": round(report.macro.precision, 6),
             "recall": round(report.macro.recall, 6),
             "f1": round(report.macro.f1, 6),
         },
         "per_entity": {
-            entity_type: {
-                "tp": m.tp,
-                "fp": m.fp,
-                "fn": m.fn,
-                "precision": round(m.precision, 6),
-                "recall": round(m.recall, 6),
-                "f1": round(m.f1, 6),
-            }
-            for entity_type, m in report.per_entity.items()
+            entity_type: _counts_prf_dict(m) for entity_type, m in report.per_entity.items()
         },
         "latency": {
             "count": report.latency.count,

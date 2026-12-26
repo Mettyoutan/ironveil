@@ -89,3 +89,52 @@ def test_benchmark_cli_layer1_writes_markdown_and_json(tmp_path: Path) -> None:
     assert "# IronVeil V1 Baseline Benchmark Report" in markdown
     assert "`layer1`" in markdown
     assert "`NIK`" in markdown
+
+
+def test_benchmark_cli_both_mode_and_unready_detector(
+    tmp_path: Path,
+    monkeypatch: object,
+) -> None:
+    import pytest
+
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+    json_out = tmp_path / "both_report.json"
+
+    def _fake_ready_detector(**_kwargs: object) -> FakeNeuralNerDetector:
+        return FakeNeuralNerDetector(entities={"Budi Santoso": "PERSON"}, ready=True)
+
+    monkeypatch.setattr(benchmark_v1, "GlinerOnnxDetector", _fake_ready_detector)
+    exit_code = benchmark_v1.main(
+        [
+            "--mode",
+            "both",
+            "--dataset",
+            str(DEFAULT_DATASET_PATH),
+            "--json-out",
+            str(json_out),
+            "--warmup",
+            "0",
+        ]
+    )
+    assert exit_code == 0
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    assert [r["mode"] for r in payload["reports"]] == ["layer1", "layer1+layer2"]
+    assert payload["reports"][1]["per_entity"]["PERSON"]["tp"] > 0
+
+    def _fake_unready_detector(**_kwargs: object) -> FakeNeuralNerDetector:
+        return FakeNeuralNerDetector(ready=False)
+
+    monkeypatch.setattr(benchmark_v1, "GlinerOnnxDetector", _fake_unready_detector)
+    assert (
+        benchmark_v1.main(
+            [
+                "--mode",
+                "layer1+layer2",
+                "--dataset",
+                str(DEFAULT_DATASET_PATH),
+                "--warmup",
+                "0",
+            ]
+        )
+        == 1
+    )
