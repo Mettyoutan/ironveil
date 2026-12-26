@@ -1,13 +1,33 @@
-"""Layer 2 Neural NER protocol and offline fake adapter."""
+"""Layer 2 Neural NER protocol, GLiNER ONNX adapter, and offline fake adapter."""
 
 from __future__ import annotations
 
+import logging
+import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import Protocol
+from pathlib import Path
+from typing import Any, Protocol, cast
 
 from ironveil.privacy.deterministic import DetectedSpan, resolve_overlaps
+from ironveil.privacy.errors import PrivacyEngineUnavailableError
+
+logger = logging.getLogger("ironveil.privacy.ner_onnx")
+
+DEFAULT_GLINER_MODEL_ID = "onnx-community/gliner_multi-v2.1"
+DEFAULT_GLINER_ONNX_FILE = "onnx/model.onnx"
+_GLINER_QUERY_LABELS: tuple[str, ...] = ("person", "address")
+_LABEL_TO_CANONICAL: dict[str, str] = {
+    "person": "PERSON",
+    "per": "PERSON",
+    "person name": "PERSON",
+    "full name": "PERSON",
+    "address": "ADDRESS",
+    "street address": "ADDRESS",
+    "home address": "ADDRESS",
+    "residential address": "ADDRESS",
+}
 
 
 class NeuralNerDetector(Protocol):
@@ -20,6 +40,163 @@ class NeuralNerDetector(Protocol):
     def is_ready(self) -> bool:
         """Return True when the detector is initialized and healthy."""
         ...
+
+
+class _GlinerModel(Protocol):
+    """Minimal subset of GLiNER used by GlinerOnnxDetector."""
+
+    def predict_entities(
+        self,
+        text: str,
+        labels: Sequence[str],
+        *,
+        threshold: float = 0.5,
+        **kwargs: Any,
+    ) -> list[dict[str, Any]]: ...
+
+
+GlinerModelLoader = Callable[[str, str, bool], _GlinerModel]
+
+
+def _default_gliner_loader(
+    source: str,
+    onnx_model_file: str,
+    local_files_only: bool,
+) -> _GlinerModel:
+    from gliner import GLiNER
+
+    model = GLiNER.from_pretrained(
+        source,
+        load_onnx_model=True,
+        onnx_model_file=onnx_model_file,
+        load_tokenizer=True,
+        local_files_only=local_files_only,
+    )
+    return cast(_GlinerModel, model)
+
+
+def _resolve_onnx_model_file(
+    *,
+    model_path: str | Path | None,
+    explicit_file: str | None,
+) -> str:
+    if explicit_file:
+        return explicit_file
+    if model_path is not None:
+        base = Path(model_path)
+        if (base / DEFAULT_GLINER_ONNX_FILE).is_file():
+            return DEFAULT_GLINER_ONNX_FILE
+        if (base / "model.onnx").is_file():
+            return "model.onnx"
+    return DEFAULT_GLINER_ONNX_FILE
+
+
+def _normalize_label(raw_label: Any) -> str | None:
+    if not isinstance(raw_label, str):
+        return None
+    return _LABEL_TO_CANONICAL.get(raw_label.strip().lower())
+
+
+class GlinerOnnxDetector:
+    """Production Layer 2 Neural NER adapter backed by GLiNER ONNX Runtime."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str = DEFAULT_GLINER_MODEL_ID,
+        model_path: str | Path | None = None,
+        threshold: float = 0.5,
+        onnx_model_file: str | None = None,
+        model_loader: GlinerModelLoader | None = None,
+    ) -> None:
+        self._model_id = model_id
+        self._model_path = str(model_path) if model_path is not None else None
+        self._threshold = float(threshold)
+        self._onnx_model_file = _resolve_onnx_model_file(
+            model_path=model_path,
+            explicit_file=onnx_model_file,
+        )
+        self._lock = threading.Lock()
+        self._model: _GlinerModel | None = None
+        self._load_error_type: str | None = None
+
+        loader = model_loader or _default_gliner_loader
+        source = self._model_path if self._model_path is not None else self._model_id
+        local_files_only = self._model_path is not None
+
+        try:
+            self._model = loader(source, self._onnx_model_file, local_files_only)
+        except Exception as exc:
+            self._load_error_type = type(exc).__name__
+            logger.warning(
+                "gliner_onnx_load_failed source=%s local_only=%s error=%s",
+                source,
+                local_files_only,
+                self._load_error_type,
+            )
+
+    def is_ready(self) -> bool:
+        return self._model is not None
+
+    def detect(self, text: str) -> list[DetectedSpan]:
+        if self._model is None:
+            raise PrivacyEngineUnavailableError(
+                f"GLiNER ONNX detector is not initialized ({self._load_error_type or 'unknown'})."
+            )
+        if not text:
+            return []
+
+        try:
+            with self._lock:
+                raw_entities = self._model.predict_entities(
+                    text,
+                    list(_GLINER_QUERY_LABELS),
+                    threshold=self._threshold,
+                )
+        except PrivacyEngineUnavailableError:
+            raise
+        except Exception as exc:
+            raise PrivacyEngineUnavailableError(
+                f"GLiNER ONNX inference failed: {type(exc).__name__}"
+            ) from exc
+
+        spans: list[DetectedSpan] = []
+        text_len = len(text)
+        for entity in raw_entities:
+            if not isinstance(entity, Mapping):
+                continue
+            canonical_type = _normalize_label(entity.get("label"))
+            if canonical_type is None:
+                continue
+
+            raw_start = entity.get("start")
+            raw_end = entity.get("end")
+            raw_score = entity.get("score")
+            if (
+                not isinstance(raw_start, int)
+                or not isinstance(raw_end, int)
+                or not isinstance(raw_score, int | float)
+            ):
+                continue
+
+            score = float(raw_score)
+            if score < self._threshold:
+                continue
+            if raw_start < 0 or raw_end <= raw_start or raw_end > text_len:
+                continue
+
+            spans.append(
+                DetectedSpan(
+                    entity_type=canonical_type,
+                    start=raw_start,
+                    end=raw_end,
+                    score=score,
+                    text=text[raw_start:raw_end],
+                    source="neural_ner",
+                )
+            )
+
+        return resolve_overlaps(spans)
 
 
 class FakeNeuralNerDetector:

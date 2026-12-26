@@ -14,6 +14,12 @@ dependencies = [
     "presidio-analyzer>=2.2.366",
 ]
 
+[project.optional-dependencies]
+ner = [
+    "gliner>=0.2.31",
+    "onnxruntime>=1.32.0",
+]
+
 [dependency-groups]
 dev = [
     "mypy>=2.5.0",
@@ -49,5 +55,5 @@ mypy_path = ["src", "scripts"]
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
-module = ["asyncpg", "asyncpg.*"]
+module = ["asyncpg", "asyncpg.*", "gliner", "gliner.*"]
 ignore_missing_imports = true

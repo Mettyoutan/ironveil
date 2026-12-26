@@ -16,6 +16,7 @@ from ironveil.privacy.deterministic import (
     DeterministicIndonesianDetector,
     resolve_overlaps,
 )
+from ironveil.privacy.errors import PrivacyEngineUnavailableError
 from ironveil.privacy.ner_onnx import NeuralNerDetector
 from ironveil.privacy.secrets import SecretDetector
 
@@ -25,10 +26,6 @@ _PLACEHOLDER_PATTERN = re.compile(r"<IV_[A-Z0-9_]+_\d+>", re.IGNORECASE)
 SECRET_BLOCKED_MESSAGE = (
     "Request blocked because a Secret was detected and strict_block_secrets is enabled."
 )
-
-
-class PrivacyEngineUnavailableError(Exception):
-    """Raised when privacy inspection fails or times out (Fail-Closed 503)."""
 
 
 class SecretBlockedError(Exception):

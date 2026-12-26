@@ -18,14 +18,23 @@ from ironveil.privacy.engine import (
     rehydrate_chat_completion,
     rehydrate_text,
 )
-from ironveil.privacy.ner_onnx import FakeNeuralNerDetector, NeuralNerDetector
+from ironveil.privacy.ner_onnx import (
+    DEFAULT_GLINER_MODEL_ID,
+    DEFAULT_GLINER_ONNX_FILE,
+    FakeNeuralNerDetector,
+    GlinerOnnxDetector,
+    NeuralNerDetector,
+)
 from ironveil.privacy.secrets import SecretDetector, shannon_entropy
 
 __all__ = [
+    "DEFAULT_GLINER_MODEL_ID",
+    "DEFAULT_GLINER_ONNX_FILE",
     "DefaultPrivacyEngine",
     "DetectedSpan",
     "DeterministicIndonesianDetector",
     "FakeNeuralNerDetector",
+    "GlinerOnnxDetector",
     "KEMENDAGRI_PROVINCE_CODES",
     "MaskResult",
     "NeuralNerDetector",

@@ -30,6 +30,7 @@ from ironveil.auth import PostgresTenantRepository, TenantAuthenticator, TenantR
 from ironveil.config import Settings, get_settings
 from ironveil.privacy import (
     DefaultPrivacyEngine,
+    GlinerOnnxDetector,
     MaskResult,
     PrivacyEngine,
     PrivacyEngineUnavailableError,
@@ -125,9 +126,18 @@ def create_app(
         redis_client: redis.Redis | None = None
         created_upstream: UpstreamClient | None = None
 
-        active_privacy_engine = (
-            privacy_engine if privacy_engine is not None else DefaultPrivacyEngine()
-        )
+        if privacy_engine is not None:
+            active_privacy_engine = privacy_engine
+        elif cfg.ner_onnx_enabled:
+            neural_detector = await asyncio.to_thread(
+                GlinerOnnxDetector,
+                model_id=cfg.ner_onnx_model_id,
+                model_path=cfg.ner_onnx_model_path,
+                threshold=cfg.ner_onnx_threshold,
+            )
+            active_privacy_engine = DefaultPrivacyEngine(neural_detector=neural_detector)
+        else:
+            active_privacy_engine = DefaultPrivacyEngine()
         instance.state.privacy_engine = active_privacy_engine
 
         async def check_privacy_engine() -> bool:
