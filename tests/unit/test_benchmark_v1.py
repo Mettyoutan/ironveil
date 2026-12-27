@@ -276,7 +276,7 @@ def test_run_threshold_sweep_and_formatters() -> None:
 
 @pytest.mark.parametrize(
     "bad_thresholds",
-    [[], [-0.1], [1.1], [float("nan")], [float("inf")]],
+    [[], [-0.1], [1.1], [float("nan")], [float("inf")], [0.5, 0.5]],
 )
 def test_run_threshold_sweep_rejects_invalid_thresholds(bad_thresholds: list[float]) -> None:
     with pytest.raises(ValueError):
@@ -431,6 +431,9 @@ def test_benchmark_cli_threshold_sweep_unready_detector_returns_nonzero(
         ["--thresholds", "not-a-float"],
         ["--thresholds", "-0.1,0.5"],
         ["--thresholds", "0.5,1.2"],
+        ["--thresholds", "0.3,,0.5"],
+        ["--thresholds", "0.3,0.5,"],
+        ["--thresholds", "0.5,0.5"],
         ["--mode", "layer1", "--thresholds", "0.3,0.5"],
         ["--mode", "both", "--thresholds", "0.3,0.5"],
     ],

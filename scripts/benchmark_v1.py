@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -22,6 +21,7 @@ from ironveil.eval import (
     run_threshold_sweep,
     sweep_result_to_dict,
 )
+from ironveil.eval.runner import validate_thresholds
 from ironveil.privacy import DefaultPrivacyEngine, GlinerOnnxDetector
 
 _DETECTOR_UNREADY_MESSAGE = (
@@ -32,25 +32,42 @@ _DETECTOR_UNREADY_MESSAGE = (
 
 
 class _DetectorNotReadyError(RuntimeError):
-    """Raised when GlinerOnnxDetector fails to initialize during a sweep."""
+    """Raised when GlinerOnnxDetector fails to initialize."""
 
 
 def _parse_thresholds(raw: str) -> list[float]:
-    parts = [part.strip() for part in raw.split(",") if part.strip()]
-    if not parts:
+    if not raw.strip():
         raise ValueError("--thresholds must contain at least one value in [0.0, 1.0].")
-    thresholds: list[float] = []
-    for part in parts:
+    parsed: list[float] = []
+    for segment in raw.split(","):
+        part = segment.strip()
+        if not part:
+            raise ValueError(
+                f"Invalid --thresholds value {raw!r}: empty entry between commas is not allowed."
+            )
         try:
-            value = float(part)
+            parsed.append(float(part))
         except ValueError as exc:
             raise ValueError(
                 f"Invalid threshold {part!r}: expected a float in [0.0, 1.0]."
             ) from exc
-        if not math.isfinite(value) or value < 0.0 or value > 1.0:
-            raise ValueError(f"Invalid threshold {part!r}: expected a finite float in [0.0, 1.0].")
-        thresholds.append(value)
-    return thresholds
+    return validate_thresholds(parsed)
+
+
+def _build_layer2_engine(
+    *,
+    model_id: str,
+    model_path: Path | None,
+    threshold: float,
+) -> DefaultPrivacyEngine:
+    detector = GlinerOnnxDetector(
+        model_id=model_id,
+        model_path=model_path,
+        threshold=threshold,
+    )
+    if not detector.is_ready():
+        raise _DetectorNotReadyError
+    return DefaultPrivacyEngine(neural_detector=detector)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -158,20 +175,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         samples = load_dataset(args.dataset)
 
-        def _build_sweep_engine(threshold: float) -> DefaultPrivacyEngine:
-            detector = GlinerOnnxDetector(
-                model_id=args.model_id,
-                model_path=args.model_path,
-                threshold=threshold,
-            )
-            if not detector.is_ready():
-                raise _DetectorNotReadyError
-            return DefaultPrivacyEngine(neural_detector=detector)
-
         try:
             sweep_results = run_threshold_sweep(
                 thresholds,
-                _build_sweep_engine,
+                lambda threshold: _build_layer2_engine(
+                    model_id=args.model_id,
+                    model_path=args.model_path,
+                    threshold=threshold,
+                ),
                 samples,
                 mode="layer1+layer2",
                 warmup=args.warmup,
@@ -206,15 +217,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         reports.append(run_benchmark("layer1", layer1_engine, samples, warmup=args.warmup))
 
     if mode in ("layer1+layer2", "both"):
-        detector = GlinerOnnxDetector(
-            model_id=args.model_id,
-            model_path=args.model_path,
-            threshold=args.threshold,
-        )
-        if not detector.is_ready():
+        try:
+            combined_engine = _build_layer2_engine(
+                model_id=args.model_id,
+                model_path=args.model_path,
+                threshold=args.threshold,
+            )
+        except _DetectorNotReadyError:
             print(_DETECTOR_UNREADY_MESSAGE, file=sys.stderr)
             return 1
-        combined_engine = DefaultPrivacyEngine(neural_detector=detector)
         reports.append(run_benchmark("layer1+layer2", combined_engine, samples, warmup=args.warmup))
 
     markdown = format_markdown_report(reports)

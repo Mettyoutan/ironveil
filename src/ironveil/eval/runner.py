@@ -54,6 +54,24 @@ def run_benchmark(
     return evaluate_predictions(mode, evaluations)
 
 
+def validate_thresholds(thresholds: Sequence[float]) -> list[float]:
+    """Validate a non-empty sequence of unique finite thresholds in [0.0, 1.0]."""
+    if not thresholds:
+        raise ValueError("thresholds must contain at least one value.")
+
+    validated: list[float] = []
+    seen: set[float] = set()
+    for raw in thresholds:
+        value = float(raw)
+        if not math.isfinite(value) or value < 0.0 or value > 1.0:
+            raise ValueError(f"Invalid threshold {raw!r}: expected a finite float in [0.0, 1.0].")
+        if value in seen:
+            raise ValueError(f"Duplicate threshold {value!r}: thresholds must be unique.")
+        seen.add(value)
+        validated.append(value)
+    return validated
+
+
 def run_threshold_sweep(
     thresholds: Sequence[float],
     engine_factory: Callable[[float], PrivacyEngine],
@@ -63,15 +81,7 @@ def run_threshold_sweep(
     warmup: int = 1,
 ) -> list[ThresholdSweepResult]:
     """Run PrivacyEngine benchmarks across multiple Layer 2 confidence thresholds."""
-    if not thresholds:
-        raise ValueError("thresholds must contain at least one value.")
-
-    validated: list[float] = []
-    for raw in thresholds:
-        value = float(raw)
-        if not math.isfinite(value) or value < 0.0 or value > 1.0:
-            raise ValueError(f"Invalid threshold {raw!r}: expected a finite float in [0.0, 1.0].")
-        validated.append(value)
+    validated = validate_thresholds(thresholds)
 
     results: list[ThresholdSweepResult] = []
     for threshold in validated:
