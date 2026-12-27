@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import math
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from ironveil.eval.dataset import DatasetSample
 from ironveil.eval.metrics import (
     BenchmarkReport,
     EvalSpan,
     SampleEvaluation,
+    ThresholdSweepResult,
     evaluate_predictions,
 )
 from ironveil.privacy.engine import PrivacyEngine
@@ -50,3 +52,30 @@ def run_benchmark(
         )
 
     return evaluate_predictions(mode, evaluations)
+
+
+def run_threshold_sweep(
+    thresholds: Sequence[float],
+    engine_factory: Callable[[float], PrivacyEngine],
+    samples: Sequence[DatasetSample],
+    *,
+    mode: str = "layer1+layer2",
+    warmup: int = 1,
+) -> list[ThresholdSweepResult]:
+    """Run PrivacyEngine benchmarks across multiple Layer 2 confidence thresholds."""
+    if not thresholds:
+        raise ValueError("thresholds must contain at least one value.")
+
+    validated: list[float] = []
+    for raw in thresholds:
+        value = float(raw)
+        if not math.isfinite(value) or value < 0.0 or value > 1.0:
+            raise ValueError(f"Invalid threshold {raw!r}: expected a finite float in [0.0, 1.0].")
+        validated.append(value)
+
+    results: list[ThresholdSweepResult] = []
+    for threshold in validated:
+        engine = engine_factory(threshold)
+        report = run_benchmark(mode, engine, samples, warmup=warmup)
+        results.append(ThresholdSweepResult(threshold=threshold, report=report))
+    return results

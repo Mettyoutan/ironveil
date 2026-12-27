@@ -93,6 +93,14 @@ class BenchmarkReport:
     latency: LatencyStats
 
 
+@dataclass(frozen=True)
+class ThresholdSweepResult:
+    """Evaluation report paired with the Layer 2 confidence threshold that produced it."""
+
+    threshold: float
+    report: BenchmarkReport
+
+
 def _safe_div(numerator: float, denominator: float) -> float:
     return numerator / denominator if denominator > 0 else 0.0
 
@@ -399,5 +407,53 @@ def format_markdown_report(reports: Sequence[BenchmarkReport]) -> str:
                 f"{char_metrics.precision:.4f} | {char_metrics.recall:.4f} | "
                 f"{char_metrics.f1:.4f} |"
             )
+
+    return "\n".join(lines) + "\n"
+
+
+def _format_threshold(threshold: float) -> str:
+    if round(threshold, 2) == threshold:
+        return f"{threshold:.2f}"
+    return f"{threshold:.4f}".rstrip("0").rstrip(".")
+
+
+def sweep_result_to_dict(result: ThresholdSweepResult) -> dict[str, Any]:
+    """Serialize a ThresholdSweepResult into a JSON-compatible dictionary."""
+    return {
+        "threshold": result.threshold,
+        "report": report_to_dict(result.report),
+    }
+
+
+def format_threshold_sweep_markdown(results: Sequence[ThresholdSweepResult]) -> str:
+    """Render a side-by-side Markdown comparison table across Layer 2 thresholds."""
+    lines: list[str] = [
+        "# IronVeil Layer 2 Threshold Sweep Report",
+        "",
+        "| Threshold | Micro P | Micro R | Micro F1 | Macro F1 | "
+        "Char Micro P | Char Micro R | Char Micro F1 | Char Macro F1 | "
+        "PERSON Char R | ADDRESS Char R | Hard-Neg FPR | p50 (ms) | p95 (ms) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
+        "---: | ---: | ---: | ---: | ---: |",
+    ]
+    for item in results:
+        report = item.report
+        person_char_r = (
+            report.char_per_entity["PERSON"].recall if "PERSON" in report.char_per_entity else 0.0
+        )
+        address_char_r = (
+            report.char_per_entity["ADDRESS"].recall if "ADDRESS" in report.char_per_entity else 0.0
+        )
+        lines.append(
+            f"| `{_format_threshold(item.threshold)}` | "
+            f"{report.micro.precision:.4f} | {report.micro.recall:.4f} | "
+            f"{report.micro.f1:.4f} | {report.macro.f1:.4f} | "
+            f"{report.char_micro.precision:.4f} | {report.char_micro.recall:.4f} | "
+            f"{report.char_micro.f1:.4f} | {report.char_macro.f1:.4f} | "
+            f"{person_char_r:.4f} | {address_char_r:.4f} | "
+            f"{report.hard_negative_fpr:.4f} "
+            f"({report.hard_negative_false_positives}/{report.hard_negative_samples}) | "
+            f"{report.latency.p50_ms:.2f} | {report.latency.p95_ms:.2f} |"
+        )
 
     return "\n".join(lines) + "\n"

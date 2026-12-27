@@ -18,12 +18,15 @@ from ironveil.eval.metrics import (
     LatencyStats,
     MacroMetrics,
     SampleEvaluation,
+    ThresholdSweepResult,
     evaluate_predictions,
     format_markdown_report,
+    format_threshold_sweep_markdown,
     percentile,
     report_to_dict,
+    sweep_result_to_dict,
 )
-from ironveil.eval.runner import run_benchmark
+from ironveil.eval.runner import run_benchmark, run_threshold_sweep
 
 __all__ = [
     "AggregateMetrics",
@@ -38,12 +41,16 @@ __all__ = [
     "LatencyStats",
     "MacroMetrics",
     "SampleEvaluation",
+    "ThresholdSweepResult",
     "VALID_CATEGORIES",
     "VALID_ENTITY_TYPES",
     "evaluate_predictions",
     "format_markdown_report",
+    "format_threshold_sweep_markdown",
     "load_dataset",
     "percentile",
     "report_to_dict",
     "run_benchmark",
+    "run_threshold_sweep",
+    "sweep_result_to_dict",
 ]
