@@ -3,6 +3,7 @@
 from ironveil.eval.dataset import (
     DEFAULT_DATASET_PATH,
     V2_DATASET_PATH,
+    V2_HOLDOUT_DATASET_PATH,
     VALID_CATEGORIES,
     VALID_ENTITY_TYPES,
     DatasetSample,
@@ -33,6 +34,7 @@ __all__ = [
     "BenchmarkReport",
     "DEFAULT_DATASET_PATH",
     "V2_DATASET_PATH",
+    "V2_HOLDOUT_DATASET_PATH",
     "DatasetSample",
     "DatasetValidationError",
     "EntityMetrics",

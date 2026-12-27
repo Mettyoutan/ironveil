@@ -45,6 +45,10 @@ V2_DATASET_PATH: Path = (
     / "v2_indonesian_synthetic.jsonl"
 )
 
+V2_HOLDOUT_DATASET_PATH: Path = (
+    Path(__file__).resolve().parents[3] / "benchmarks" / "datasets" / "v2_indonesian_holdout.jsonl"
+)
+
 
 class DatasetValidationError(ValueError):
     """Raised when an evaluation dataset file contains malformed or invalid annotations."""
