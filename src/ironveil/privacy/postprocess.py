@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 
-from ironveil.privacy.primitives import DetectedSpan, resolve_overlaps
+from ironveil.privacy.primitives import DetectedSpan, resolve_overlaps, spans_overlap
 
 _TOKEN_PATTERN = re.compile(r"[a-z]+", re.IGNORECASE)
 _ALNUM_TOKEN_PATTERN = re.compile(r"[a-z0-9]+", re.IGNORECASE)
@@ -424,6 +425,9 @@ _IDENTIFIER_ADDRESS_MARKERS: frozenset[str] = frozenset(
         "unit",
         "tower",
         "menara",
+        "gedung",
+        "lt",
+        "lantai",
         "kav",
         "kavling",
         "lot",
@@ -435,19 +439,19 @@ _IDENTIFIER_ADDRESS_MARKERS: frozenset[str] = frozenset(
     }
 )
 
-_NAMED_BLOCK_OR_TOWER_PATTERN = re.compile(
-    r"\b(?:blok|block|tower|menara)[ \t]+[a-z0-9]{1,4}\b",
-    re.IGNORECASE,
-)
 _KODE_POS_PATTERN = re.compile(r"\bkode[ \t]+pos\b", re.IGNORECASE)
 
 _ADDRESS_GAP_CONNECTOR = (
     r"(?:no\.?|nomor|blok|block|rt\.?|rw\.?|kel\.?|kelurahan|kec\.?|kecamatan"
-    r"|kab\.?|kabupaten|kota|prov\.?|provinsi|unit|tower|menara|gedung"
-    r"|lt\.?|lantai|kav\.?|kavling|km\.?|gg\.?|gang|jl\.?|jalan|kode[ \t]+pos|kodepos)"
+    r"|kab\.?|kabupaten|unit|tower|menara|gedung|lt\.?|lantai|kav\.?|kavling"
+    r"|kode[ \t]+pos|kodepos)"
 )
 _ADDRESS_MERGE_GAP_PATTERN = re.compile(
     rf"^[ \t,/\-]*(?:{_ADDRESS_GAP_CONNECTOR}[ \t,/\-:]*)*$",
+    re.IGNORECASE,
+)
+_ABBREV_END_PATTERN = re.compile(
+    r"(?<!\w)(?:jl|jln|gg|apt|perum|komp|no|kel|kec|kab|kp|lt|kav|rt|rw)$",
     re.IGNORECASE,
 )
 _MIN_NON_ADDRESS_NUMERIC_DIGITS = 6
@@ -457,7 +461,12 @@ _ADDRESS_PREFIX_PATTERN = re.compile(
     r"|apartemen|apt\.?|rusun(?:awa|ami)?|jalan|jl\.?|jln\.?|gang|gg\.?)(?=[ \t])",
     re.IGNORECASE,
 )
-_LEFT_EXPAND_HARD_BREAK_PATTERN = re.compile(r"[\n\r;:!?()\[\]\"']")
+_LEADING_ADDRESS_PREFIX_PATTERN = re.compile(
+    r"^(?:perumahan|perum\.?|cluster|klaster|kompleks?|komp\.?"
+    r"|apartemen|apt\.?|rusun(?:awa|ami)?|jalan|jl\.?|jln\.?|gang|gg\.?)(?=[ \t])",
+    re.IGNORECASE,
+)
+_LEFT_EXPAND_HARD_BREAK_PATTERN = re.compile(r"[,\n\r;:!?()\[\]\"']")
 _SENTENCE_PERIOD_PATTERN = re.compile(r"([a-z0-9]+)\.(?=[ \t]|$)", re.IGNORECASE)
 _ALLOWED_ADDRESS_ABBREVIATIONS: frozenset[str] = frozenset(
     {
@@ -581,6 +590,12 @@ _LEFT_EXPAND_STOPWORDS: frozenset[str] = frozenset(
         "belakang",
         "samping",
         "seberang",
+        "milik",
+        "lama",
+        "baru",
+        "dijual",
+        "disewa",
+        "disewakan",
     }
 )
 _LEFT_EXPAND_MAX_WINDOW = 80
@@ -619,35 +634,29 @@ def _left_expand_address_spans(
     expanded: list[DetectedSpan] = []
     min_start = 0
     for span in sorted(address_spans, key=lambda s: (s.start, -s.end)):
+        if _LEADING_ADDRESS_PREFIX_PATTERN.match(span.text.lstrip()):
+            expanded.append(span)
+            min_start = max(min_start, span.end)
+            continue
+
         window_start = max(min_start, span.start - _LEFT_EXPAND_MAX_WINDOW)
-        window = text[window_start : span.start]
         new_start = span.start
 
-        for match in _ADDRESS_PREFIX_PATTERN.finditer(window):
-            between = window[match.end() :]
+        matches = list(_ADDRESS_PREFIX_PATTERN.finditer(text, window_start, span.start))
+        for match in reversed(matches):
+            between = text[match.end() : span.start]
             if _is_valid_left_expansion_between(between):
-                new_start = window_start + match.start()
+                new_start = match.start()
                 break
 
         if new_start < span.start:
-            updated = DetectedSpan(
-                entity_type="ADDRESS",
-                start=new_start,
-                end=span.end,
-                score=span.score,
-                text=text[new_start : span.end],
-                source=span.source,
-            )
+            updated = replace(span, start=new_start, text=text[new_start : span.end])
             expanded.append(updated)
-            min_start = updated.end
+            min_start = max(min_start, updated.end)
         else:
             expanded.append(span)
-            min_start = span.end
+            min_start = max(min_start, span.end)
     return expanded
-
-
-def _spans_overlap(a: DetectedSpan, b: DetectedSpan) -> bool:
-    return not (a.end <= b.start or a.start >= b.end)
 
 
 def _extract_normalized_tokens(text: str) -> list[str]:
@@ -677,6 +686,12 @@ def _is_long_numeric_id_span(span: DetectedSpan) -> bool:
     return len(_DIGIT_PATTERN.findall(span.text)) >= _MIN_NON_ADDRESS_NUMERIC_DIGITS
 
 
+def _can_merge_address_gap(prev_text: str, gap: str) -> bool:
+    if gap.startswith(".") and _ABBREV_END_PATTERN.search(prev_text):
+        gap = gap[1:]
+    return bool(_ADDRESS_MERGE_GAP_PATTERN.fullmatch(gap))
+
+
 def _merge_adjacent_address_spans(
     text: str,
     address_spans: list[DetectedSpan],
@@ -688,17 +703,13 @@ def _merge_adjacent_address_spans(
     merged: list[DetectedSpan] = [ordered[0]]
     for curr in ordered[1:]:
         prev = merged[-1]
-        if curr.start <= prev.end or _ADDRESS_MERGE_GAP_PATTERN.fullmatch(
-            text[prev.end : curr.start]
-        ):
+        if curr.start <= prev.end or _can_merge_address_gap(prev.text, text[prev.end : curr.start]):
             new_end = max(prev.end, curr.end)
-            merged[-1] = DetectedSpan(
-                entity_type="ADDRESS",
-                start=prev.start,
+            merged[-1] = replace(
+                prev,
                 end=new_end,
                 score=max(prev.score, curr.score),
                 text=text[prev.start : new_end],
-                source=prev.source,
             )
         else:
             merged.append(curr)
@@ -718,12 +729,9 @@ def _has_specific_address_context(span_text: str) -> bool:
         return True
 
     has_digit = bool(_DIGIT_PATTERN.search(span_text))
-    if has_digit and (
+    return has_digit and (
         bool(token_set & _IDENTIFIER_ADDRESS_MARKERS) or bool(_KODE_POS_PATTERN.search(span_text))
-    ):
-        return True
-
-    return bool(_NAMED_BLOCK_OR_TOWER_PATTERN.search(span_text))
+    )
 
 
 def _is_suppressed_address_span(span: DetectedSpan) -> bool:
@@ -731,7 +739,7 @@ def _is_suppressed_address_span(span: DetectedSpan) -> bool:
 
 
 def postprocess_neural_spans(text: str, spans: list[DetectedSpan]) -> list[DetectedSpan]:
-    """Filter Layer 2 Neural NER spans with deterministic guardrails before overlap resolution."""
+    """Apply deterministic Layer 2 PERSON/ADDRESS guardrails and resolve span overlaps."""
     if not spans:
         return []
 
@@ -758,7 +766,7 @@ def postprocess_neural_spans(text: str, spans: list[DetectedSpan]) -> list[Detec
         for span in other_spans
         if not (
             span.entity_type == "PERSON"
-            and any(_spans_overlap(span, addr) for addr in kept_addresses)
+            and any(spans_overlap(span, addr) for addr in kept_addresses)
         )
     ]
 

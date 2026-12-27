@@ -263,6 +263,24 @@ def test_gliner_onnx_detector_guards_readiness_and_error_state_under_lock() -> N
     assert detector.is_ready() is False
 
 
+def _make_prediction(
+    text: str,
+    phrase: str,
+    *,
+    label: str = "person",
+    score: float = 0.85,
+    after: int = 0,
+) -> dict[str, Any]:
+    start = text.index(phrase, after)
+    return {
+        "start": start,
+        "end": start + len(phrase),
+        "text": phrase,
+        "label": label,
+        "score": score,
+    }
+
+
 def _build_predictions(
     text: str,
     phrases: Sequence[str],
@@ -270,16 +288,7 @@ def _build_predictions(
     label: str = "person",
     score: float = 0.85,
 ) -> list[dict[str, Any]]:
-    return [
-        {
-            "start": text.index(phrase),
-            "end": text.index(phrase) + len(phrase),
-            "text": phrase,
-            "label": label,
-            "score": score,
-        }
-        for phrase in phrases
-    ]
+    return [_make_prediction(text, phrase, label=label, score=score) for phrase in phrases]
 
 
 def test_gliner_onnx_detector_suppresses_standalone_honorifics_and_supports_ab_toggle() -> None:
@@ -426,18 +435,22 @@ def test_privacy_engine_fails_closed_when_gliner_detector_raises() -> None:
 def test_gliner_onnx_detector_suppresses_pure_digit_and_standalone_location_addresses() -> None:
     text = (
         "Nomor resi 8801234567890123 dan kode 1234-5678-9012 dikirim dari Denpasar "
-        "via kantor pusat Jakarta dan terminal tiga atau Terminal 3 menuju "
-        "Jl. Sudirman No. 45, Jakarta Selatan serta Perumahan Griya Asri Blok C4."
+        "via kantor pusat Jakarta, Blok M, Menara BCA, terminal tiga, atau Terminal 3 menuju "
+        "Gedung Merdeka Lt. 5 dan Jl. Sudirman No. 45, Jakarta Selatan serta "
+        "Perumahan Griya Asri Blok C4."
     )
     suppressed_phrases = [
         "8801234567890123",
         "1234-5678-9012",
         "Denpasar",
         "kantor pusat Jakarta",
+        "Blok M",
+        "Menara BCA",
         "terminal tiga",
         "Terminal 3",
     ]
     preserved_phrases = [
+        "Gedung Merdeka Lt. 5",
         "Jl. Sudirman No. 45, Jakarta Selatan",
         "Perumahan Griya Asri Blok C4",
     ]
@@ -469,34 +482,30 @@ def test_gliner_onnx_detector_merges_adjacent_address_fragments_and_keeps_separa
     text = (
         "Kirim dari Perumahan Griya Asri Blok C4 No. 12, RT/RW 03/05, Kel. Sukamaju, Bekasi 17111 "
         "ke Apartemen Sudirman Park Tower A Lt. 12 Unit 19A, Jakarta Pusat. "
+        "Alternatif: Jl. Melati No. 1, Jl. Mawar No. 2. "
         "Ref Jakarta, 8801234567890123."
     )
 
-    def _span(phrase: str, after: int = 0) -> dict[str, Any]:
-        start = text.index(phrase, after)
-        return {
-            "start": start,
-            "end": start + len(phrase),
-            "text": phrase,
-            "label": "address",
-            "score": 0.80,
-        }
-
-    p1 = _span("Perumahan Griya Asri")
-    p2 = _span("C4", p1["end"])
-    p3 = _span("12", p2["end"])
-    p4 = _span("03/05", p3["end"])
-    p5 = _span("Sukamaju", p4["end"])
-    p6 = _span("Bekasi", p5["end"])
-    p7 = _span("17111", p6["end"])
-    p8 = _span("Apartemen Sudirman Park", p7["end"])
-    p9 = _span("A", p8["end"])
-    p10 = _span("12", p9["end"])
-    p11 = _span("19A", p10["end"])
-    p12 = _span("Jakarta Pusat", p11["end"])
-    p13 = _span("Jakarta", p12["end"])
-    p14 = _span("8801234567890123", p13["end"])
-    predictions = [p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14]
+    p1 = _make_prediction(text, "Perumahan Griya Asri", label="address", score=0.80)
+    p2 = _make_prediction(text, "C4", label="address", score=0.80, after=p1["end"])
+    p3 = _make_prediction(text, "No", label="address", score=0.80, after=p2["end"])
+    p4 = _make_prediction(text, "12", label="address", score=0.80, after=p3["end"])
+    p5 = _make_prediction(text, "03/05", label="address", score=0.80, after=p4["end"])
+    p6 = _make_prediction(text, "Sukamaju", label="address", score=0.80, after=p5["end"])
+    p7 = _make_prediction(text, "Bekasi", label="address", score=0.80, after=p6["end"])
+    p8 = _make_prediction(text, "17111", label="address", score=0.80, after=p7["end"])
+    p9 = _make_prediction(
+        text, "Apartemen Sudirman Park", label="address", score=0.80, after=p8["end"]
+    )
+    p10 = _make_prediction(text, "A", label="address", score=0.80, after=p9["end"])
+    p11 = _make_prediction(text, "12", label="address", score=0.80, after=p10["end"])
+    p12 = _make_prediction(text, "19A", label="address", score=0.80, after=p11["end"])
+    p13 = _make_prediction(text, "Jakarta Pusat", label="address", score=0.80, after=p12["end"])
+    p14 = _make_prediction(text, "Jl. Melati No. 1", label="address", score=0.80, after=p13["end"])
+    p15 = _make_prediction(text, "Mawar No. 2", label="address", score=0.80, after=p14["end"])
+    p16 = _make_prediction(text, "Jakarta", label="address", score=0.80, after=p15["end"])
+    p17 = _make_prediction(text, "8801234567890123", label="address", score=0.80, after=p16["end"])
+    predictions = [p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17]
 
     detector = GlinerOnnxDetector(
         model_loader=lambda *_args: _FakeGlinerModel(predictions=predictions),
@@ -506,6 +515,8 @@ def test_gliner_onnx_detector_merges_adjacent_address_fragments_and_keeps_separa
     assert [span.text for span in spans] == [
         "Perumahan Griya Asri Blok C4 No. 12, RT/RW 03/05, Kel. Sukamaju, Bekasi 17111",
         "Apartemen Sudirman Park Tower A Lt. 12 Unit 19A, Jakarta Pusat",
+        "Jl. Melati No. 1",
+        "Jl. Mawar No. 2",
     ]
     assert all(span.entity_type == "ADDRESS" for span in spans)
 
@@ -524,7 +535,9 @@ def test_gliner_onnx_detector_left_expands_address_prefixes_without_swallowing_p
         "Tambahan di Apt. Kalibata City Tower Damar Lt. 12 serta Rusun Marunda Blok B Lt. 3, "
         "Perum Pondok Indah Blok A1, Gang Melati II No. 7, Gg. Mawar No. 3, "
         "dan Jalan Merdeka Raya No. 10. "
-        "Perumahan ini sedang direnovasi, hubungi kantor pusat Jakarta."
+        "Apartemen lama Jl. Sudirman No. 5. "
+        "Perumahan ini sedang direnovasi, hubungi kantor pusat Jakarta. "
+        "Apartemen mewah dijual cepat, Bandung."
     )
     raw_fragments = [
         "Blok C4",
@@ -537,7 +550,9 @@ def test_gliner_onnx_detector_left_expands_address_prefixes_without_swallowing_p
         "No. 7",
         "No. 3",
         "No. 10",
+        "No. 5",
         "Jakarta",
+        "Bandung",
     ]
     predictions = _build_predictions(text, raw_fragments, label="address", score=0.78)
 
@@ -557,34 +572,28 @@ def test_gliner_onnx_detector_left_expands_address_prefixes_without_swallowing_p
         "Gang Melati II No. 7",
         "Gg. Mawar No. 3",
         "Jalan Merdeka Raya No. 10",
+        "Jl. Sudirman No. 5",
     ]
     assert all(span.entity_type == "ADDRESS" for span in spans)
 
+    raw_detector = GlinerOnnxDetector(
+        model_loader=lambda *_args: _FakeGlinerModel(predictions=predictions),
+        postprocess=False,
+    )
+    assert [span.text for span in raw_detector.detect(text)] == raw_fragments
+
 
 def test_gliner_onnx_detector_drops_stray_person_covered_by_expanded_street_address() -> None:
-    text = "Kirim ke Jl. Ahmad Yani No. 12, Surabaya atas nama Budi Santoso."
+    text = (
+        "Kirim ke Jl. Ahmad Yani No. 12, Surabaya atas nama Budi Santoso. "
+        "Apartemen milik Siti Rahayu, Jakarta."
+    )
     predictions = [
-        {
-            "start": text.index("Ahmad Yani"),
-            "end": text.index("Ahmad Yani") + len("Ahmad Yani"),
-            "text": "Ahmad Yani",
-            "label": "person",
-            "score": 0.95,
-        },
-        {
-            "start": text.index("No. 12, Surabaya"),
-            "end": text.index("No. 12, Surabaya") + len("No. 12, Surabaya"),
-            "text": "No. 12, Surabaya",
-            "label": "address",
-            "score": 0.72,
-        },
-        {
-            "start": text.index("Budi Santoso"),
-            "end": text.index("Budi Santoso") + len("Budi Santoso"),
-            "text": "Budi Santoso",
-            "label": "person",
-            "score": 0.90,
-        },
+        _make_prediction(text, "Ahmad Yani", label="person", score=0.95),
+        _make_prediction(text, "No. 12, Surabaya", label="address", score=0.72),
+        _make_prediction(text, "Budi Santoso", label="person", score=0.90),
+        _make_prediction(text, "Siti Rahayu", label="person", score=0.91),
+        _make_prediction(text, "Jakarta", label="address", score=0.80),
     ]
 
     detector = GlinerOnnxDetector(
@@ -595,6 +604,19 @@ def test_gliner_onnx_detector_drops_stray_person_covered_by_expanded_street_addr
     assert [(span.entity_type, span.text) for span in spans] == [
         ("ADDRESS", "Jl. Ahmad Yani No. 12, Surabaya"),
         ("PERSON", "Budi Santoso"),
+        ("PERSON", "Siti Rahayu"),
+    ]
+
+    raw_detector = GlinerOnnxDetector(
+        model_loader=lambda *_args: _FakeGlinerModel(predictions=predictions),
+        postprocess=False,
+    )
+    assert [(span.entity_type, span.text) for span in raw_detector.detect(text)] == [
+        ("PERSON", "Ahmad Yani"),
+        ("ADDRESS", "No. 12, Surabaya"),
+        ("PERSON", "Budi Santoso"),
+        ("PERSON", "Siti Rahayu"),
+        ("ADDRESS", "Jakarta"),
     ]
 
 
@@ -605,30 +627,20 @@ def test_privacy_engine_with_address_guardrails_masks_rehydrates_and_toggle() ->
         "Resi 8801234567890123 dari kantor pusat Jakarta. "
         "Alamat saya di Perumahan Griya Asri Blok C4, RT/RW 03/05, Bekasi "
         "dan kirim ke Jl. Ahmad Yani No. 12, Surabaya. "
-        f"NIK {nik}, token {secret}."
+        f"NIK {nik}, rahasia {secret}."
     )
 
-    def _pred(phrase: str, label: str, score: float) -> dict[str, Any]:
-        start = content.index(phrase)
-        return {
-            "start": start,
-            "end": start + len(phrase),
-            "text": phrase,
-            "label": label,
-            "score": score,
-        }
-
     predictions = [
-        _pred("8801234567890123", "address", 0.88),
-        _pred("kantor pusat Jakarta", "address", 0.82),
-        _pred("Blok C4", "address", 0.81),
-        _pred("03/05", "address", 0.78),
-        _pred("Bekasi", "address", 0.79),
-        _pred("Ahmad Yani", "person", 0.96),
-        _pred("No. 12, Surabaya", "address", 0.75),
+        _make_prediction(content, "8801234567890123", label="address", score=0.88),
+        _make_prediction(content, "kantor pusat Jakarta", label="address", score=0.82),
+        _make_prediction(content, "Blok C4", label="address", score=0.81),
+        _make_prediction(content, "03/05", label="address", score=0.78),
+        _make_prediction(content, "Bekasi", label="address", score=0.79),
+        _make_prediction(content, "Ahmad Yani", label="person", score=0.96),
+        _make_prediction(content, "No. 12, Surabaya", label="address", score=0.75),
         # Higher-confidence neural ADDRESS overlapping Layer 1 NIK and Secret
-        _pred(nik, "address", 0.99),
-        _pred(secret, "address", 0.99),
+        _make_prediction(content, nik, label="address", score=0.99),
+        _make_prediction(content, secret, label="address", score=0.99),
     ]
 
     detector = GlinerOnnxDetector(
@@ -640,7 +652,7 @@ def test_privacy_engine_with_address_guardrails_masks_rehydrates_and_toggle() ->
     assert result.messages[0]["content"] == (
         "Resi 8801234567890123 dari kantor pusat Jakarta. "
         "Alamat saya di <IV_ADDRESS_1> dan kirim ke <IV_ADDRESS_2>. "
-        "NIK <IV_NIK_1>, token <REDACTED_SECRET_1>."
+        "NIK <IV_NIK_1>, rahasia <REDACTED_SECRET_1>."
     )
     assert result.mapping == {
         "<IV_ADDRESS_1>": "Perumahan Griya Asri Blok C4, RT/RW 03/05, Bekasi",
@@ -652,11 +664,11 @@ def test_privacy_engine_with_address_guardrails_masks_rehydrates_and_toggle() ->
 
     upstream_reply = (
         "Pengiriman dari <IV_ADDRESS_1> ke <IV_ADDRESS_2> "
-        "untuk NIK <IV_NIK_1> (token <REDACTED_SECRET_1>)."
+        "untuk NIK <IV_NIK_1> (rahasia <REDACTED_SECRET_1>)."
     )
     assert rehydrate_text(upstream_reply, result.mapping) == (
         "Pengiriman dari Perumahan Griya Asri Blok C4, RT/RW 03/05, Bekasi "
-        f"ke Jl. Ahmad Yani No. 12, Surabaya untuk NIK {nik} (token <REDACTED_SECRET_1>)."
+        f"ke Jl. Ahmad Yani No. 12, Surabaya untuk NIK {nik} (rahasia <REDACTED_SECRET_1>)."
     )
 
     raw_detector = GlinerOnnxDetector(

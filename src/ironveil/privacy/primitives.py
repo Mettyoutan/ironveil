@@ -97,6 +97,11 @@ def normalize_placeholder_mapping(mapping: Mapping[str, str]) -> dict[str, str]:
     }
 
 
+def spans_overlap(first: DetectedSpan, second: DetectedSpan) -> bool:
+    """Return True when two spans share at least one character offset."""
+    return not (first.end <= second.start or first.start >= second.end)
+
+
 def resolve_overlaps(spans: list[DetectedSpan]) -> list[DetectedSpan]:
     """Resolve overlapping spans (Secret > Deterministic > Neural NER, then score/len/priority)."""
     ordered = sorted(
@@ -113,10 +118,7 @@ def resolve_overlaps(spans: list[DetectedSpan]) -> list[DetectedSpan]:
     )
     accepted: list[DetectedSpan] = []
     for candidate in ordered:
-        if any(
-            not (candidate.end <= existing.start or candidate.start >= existing.end)
-            for existing in accepted
-        ):
+        if any(spans_overlap(candidate, existing) for existing in accepted):
             continue
         accepted.append(candidate)
     return sorted(accepted, key=lambda s: s.start)
