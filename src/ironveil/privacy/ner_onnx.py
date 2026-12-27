@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+from ironveil.privacy.postprocess import postprocess_neural_spans
 from ironveil.privacy.primitives import (
     DetectedSpan,
     PrivacyEngineUnavailableError,
@@ -104,10 +105,12 @@ class GlinerOnnxDetector:
         threshold: float = 0.5,
         onnx_model_file: str | None = None,
         model_loader: GlinerModelLoader | None = None,
+        postprocess: bool = True,
     ) -> None:
         self._model_id = model_id
         self._model_path = str(model_path) if model_path is not None else None
         self._threshold = float(threshold)
+        self._postprocess = bool(postprocess)
         self._onnx_model_file = _resolve_onnx_model_file(
             model_path=model_path,
             explicit_file=onnx_model_file,
@@ -196,6 +199,18 @@ class GlinerOnnxDetector:
                     source="neural_ner",
                 )
             )
+
+        if self._postprocess:
+            try:
+                spans = postprocess_neural_spans(text, spans)
+            except PrivacyEngineUnavailableError:
+                raise
+            except Exception as exc:
+                error_type = type(exc).__name__
+                logger.warning("gliner_onnx_postprocess_failed error=%s", error_type)
+                raise PrivacyEngineUnavailableError(
+                    f"GLiNER ONNX post-processing failed: {error_type}"
+                ) from exc
 
         return resolve_overlaps(spans)
 

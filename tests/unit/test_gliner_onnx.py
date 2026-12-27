@@ -13,10 +13,12 @@ from pydantic import ValidationError
 
 from ironveil.config import Settings
 from ironveil.privacy import (
+    DefaultPrivacyEngine,
     DetectedSpan,
     GlinerOnnxDetector,
     NeuralNerDetector,
     PrivacyEngineUnavailableError,
+    rehydrate_text,
 )
 
 
@@ -259,3 +261,171 @@ def test_gliner_onnx_detector_guards_readiness_and_error_state_under_lock() -> N
     assert all(isinstance(err, PrivacyEngineUnavailableError) for err in errors)
     assert ready_results == [False]
     assert detector.is_ready() is False
+
+
+def test_gliner_onnx_detector_suppresses_standalone_honorifics_and_supports_ab_toggle() -> None:
+    text = "Terima kasih Pak, baik Bu. Kepada Bapak/Ibu dan Sdr. maupun Dr. harap maklum."
+    phrases = ["Pak", "Bu", "Bapak/Ibu", "Sdr.", "Dr."]
+    predictions = [
+        {
+            "start": text.index(phrase),
+            "end": text.index(phrase) + len(phrase),
+            "text": phrase,
+            "label": "person",
+            "score": 0.82,
+        }
+        for phrase in phrases
+    ]
+
+    default_detector = GlinerOnnxDetector(
+        model_loader=lambda *_args: _FakeGlinerModel(predictions=predictions),
+    )
+    assert default_detector.detect(text) == []
+
+    raw_detector = GlinerOnnxDetector(
+        model_loader=lambda *_args: _FakeGlinerModel(predictions=predictions),
+        postprocess=False,
+    )
+    raw_spans = raw_detector.detect(text)
+    assert [span.text for span in raw_spans] == phrases
+
+
+def test_gliner_onnx_detector_suppresses_generic_roles_and_preserves_honorific_names() -> None:
+    text = (
+        "Koordinasi antara nasabah, pemohon, seluruh karyawan tetap, kurir, PIC, "
+        "koordinator gudang, penanggung jawab logistik, Pak satpam, dan Bu resepsionis "
+        "dilaporkan kepada Pak Bambang Hermanto, Ibu Siti Rahma, dan Dr. Hendra Wijaya."
+    )
+    suppressed_phrases = [
+        "nasabah",
+        "pemohon",
+        "seluruh karyawan tetap",
+        "kurir",
+        "PIC",
+        "koordinator gudang",
+        "penanggung jawab logistik",
+        "Pak satpam",
+        "Bu resepsionis",
+    ]
+    preserved_phrases = [
+        "Pak Bambang Hermanto",
+        "Ibu Siti Rahma",
+        "Dr. Hendra Wijaya",
+    ]
+    predictions = [
+        {
+            "start": text.index(phrase),
+            "end": text.index(phrase) + len(phrase),
+            "text": phrase,
+            "label": "person",
+            "score": 0.85,
+        }
+        for phrase in [*suppressed_phrases, *preserved_phrases]
+    ]
+
+    detector = GlinerOnnxDetector(
+        model_loader=lambda *_args: _FakeGlinerModel(predictions=predictions),
+    )
+
+    spans = detector.detect(text)
+    assert [span.text for span in spans] == preserved_phrases
+    assert all(span.entity_type == "PERSON" for span in spans)
+
+
+def test_gliner_onnx_detector_suppresses_institution_preceded_person_and_keeps_nearby_person() -> (
+    None
+):
+    text = (
+        "Rujukan ke RSUD Dr. Soetomo dan Rumah Sakit Cipto Mangunkusumo, "
+        "lalu transit dari Bandara Soekarno-Hatta menuju Universitas Hasanuddin "
+        "dan Stasiun Gambir bersama Dr. Hendra Wijaya.\n"
+        "RSUD\nBudi Santoso menunggu di loket."
+    )
+    suppressed_phrases = [
+        "Dr. Soetomo",
+        "Rumah Sakit Cipto Mangunkusumo",
+        "Soekarno-Hatta",
+        "Hasanuddin",
+        "Gambir",
+    ]
+    preserved_phrases = [
+        "Dr. Hendra Wijaya",
+        "Budi Santoso",
+    ]
+    predictions = [
+        {
+            "start": text.index(phrase),
+            "end": text.index(phrase) + len(phrase),
+            "text": phrase,
+            "label": "person",
+            "score": 0.88,
+        }
+        for phrase in [*suppressed_phrases, *preserved_phrases]
+    ]
+
+    detector = GlinerOnnxDetector(
+        model_loader=lambda *_args: _FakeGlinerModel(predictions=predictions),
+    )
+
+    spans = detector.detect(text)
+    assert [span.text for span in spans] == preserved_phrases
+    assert all(span.entity_type == "PERSON" for span in spans)
+
+
+def test_privacy_engine_with_gliner_postprocessing_preserves_layer1_and_rehydration() -> None:
+    nik = "3273011508950001"
+    secret = "sk-proj-TestFakeKey9a8b7c6d5e4f3g2h1i0j9k8l"
+    content = (
+        f"Terima kasih Pak, nasabah dan Pak satpam rujuk ke RSUD Dr. Soetomo. "
+        f"Hubungi Pak Bambang Hermanto dan Dr. Hendra Wijaya, NIK {nik}, token {secret}."
+    )
+    predictions = [
+        {"text": "Pak", "label": "person", "score": 0.84},
+        {"text": "nasabah", "label": "person", "score": 0.81},
+        {"text": "Pak satpam", "label": "person", "score": 0.79},
+        {"text": "Dr. Soetomo", "label": "person", "score": 0.87},
+        {"text": "Pak Bambang Hermanto", "label": "person", "score": 0.92},
+        {"text": "Dr. Hendra Wijaya", "label": "person", "score": 0.90},
+        # Overlapping Layer 1 NIK and Secret with higher neural confidence
+        {"text": nik, "label": "address", "score": 0.99},
+        {"text": secret, "label": "person", "score": 0.99},
+    ]
+    for item in predictions:
+        phrase = str(item["text"])
+        start = content.index(phrase)
+        item["start"] = start
+        item["end"] = start + len(phrase)
+
+    detector = GlinerOnnxDetector(
+        model_loader=lambda *_args: _FakeGlinerModel(predictions=predictions),
+    )
+    with DefaultPrivacyEngine(neural_detector=detector) as engine:
+        result = engine.mask_messages([{"role": "user", "content": content}])
+
+    assert result.messages[0]["content"] == (
+        "Terima kasih Pak, nasabah dan Pak satpam rujuk ke RSUD Dr. Soetomo. "
+        "Hubungi <IV_PERSON_1> dan <IV_PERSON_2>, NIK <IV_NIK_1>, token <REDACTED_SECRET_1>."
+    )
+    assert result.mapping == {
+        "<IV_PERSON_1>": "Pak Bambang Hermanto",
+        "<IV_PERSON_2>": "Dr. Hendra Wijaya",
+        "<IV_NIK_1>": nik,
+    }
+    assert result.entity_counts == {"PERSON": 2, "NIK": 1}
+    assert result.secrets_redacted == 1
+
+    upstream_reply = "Baik, kami konfirmasi ke <IV_PERSON_1> dan <IV_PERSON_2> (NIK <IV_NIK_1>)."
+    assert rehydrate_text(upstream_reply, result.mapping) == (
+        f"Baik, kami konfirmasi ke Pak Bambang Hermanto dan Dr. Hendra Wijaya (NIK {nik})."
+    )
+
+
+def test_privacy_engine_fails_closed_when_gliner_detector_raises() -> None:
+    detector = GlinerOnnxDetector(
+        model_loader=lambda *_args: _FakeGlinerModel(error=RuntimeError("ort crash")),
+    )
+    with (
+        DefaultPrivacyEngine(neural_detector=detector) as engine,
+        pytest.raises(PrivacyEngineUnavailableError),
+    ):
+        engine.mask_messages([{"role": "user", "content": "Halo Pak Bambang Hermanto."}])
