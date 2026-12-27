@@ -425,6 +425,11 @@ def sweep_result_to_dict(result: ThresholdSweepResult) -> dict[str, Any]:
     }
 
 
+def _char_entity_recall(report: BenchmarkReport, entity_type: str) -> float:
+    metrics = report.char_per_entity.get(entity_type)
+    return metrics.recall if metrics is not None else 0.0
+
+
 def format_threshold_sweep_markdown(results: Sequence[ThresholdSweepResult]) -> str:
     """Render a side-by-side Markdown comparison table across Layer 2 thresholds."""
     lines: list[str] = [
@@ -438,12 +443,8 @@ def format_threshold_sweep_markdown(results: Sequence[ThresholdSweepResult]) -> 
     ]
     for item in results:
         report = item.report
-        person_char_r = (
-            report.char_per_entity["PERSON"].recall if "PERSON" in report.char_per_entity else 0.0
-        )
-        address_char_r = (
-            report.char_per_entity["ADDRESS"].recall if "ADDRESS" in report.char_per_entity else 0.0
-        )
+        person_char_r = _char_entity_recall(report, "PERSON")
+        address_char_r = _char_entity_recall(report, "ADDRESS")
         lines.append(
             f"| `{_format_threshold(item.threshold)}` | "
             f"{report.micro.precision:.4f} | {report.micro.recall:.4f} | "

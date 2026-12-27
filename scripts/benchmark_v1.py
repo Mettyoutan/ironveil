@@ -20,8 +20,8 @@ from ironveil.eval import (
     run_benchmark,
     run_threshold_sweep,
     sweep_result_to_dict,
+    validate_thresholds,
 )
-from ironveil.eval.runner import validate_thresholds
 from ironveil.privacy import DefaultPrivacyEngine, GlinerOnnxDetector
 
 _DETECTOR_UNREADY_MESSAGE = (
@@ -140,6 +140,14 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_base_payload(dataset: Path, sample_count: int) -> dict[str, object]:
+    return {
+        "generated_at": datetime.now(UTC).isoformat(),
+        "dataset": str(dataset),
+        "sample_count": sample_count,
+    }
+
+
 def _write_outputs(
     markdown: str,
     json_payload: dict[str, object],
@@ -184,7 +192,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                     threshold=threshold,
                 ),
                 samples,
-                mode="layer1+layer2",
                 warmup=args.warmup,
             )
         except _DetectorNotReadyError:
@@ -193,9 +200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         markdown = format_threshold_sweep_markdown(sweep_results)
         payload: dict[str, object] = {
-            "generated_at": datetime.now(UTC).isoformat(),
-            "dataset": str(args.dataset),
-            "sample_count": len(samples),
+            **_build_base_payload(args.dataset, len(samples)),
             "mode": "layer1+layer2",
             "thresholds": thresholds,
             "sweep": [sweep_result_to_dict(item) for item in sweep_results],
@@ -230,9 +235,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     markdown = format_markdown_report(reports)
     single_payload: dict[str, object] = {
-        "generated_at": datetime.now(UTC).isoformat(),
-        "dataset": str(args.dataset),
-        "sample_count": len(samples),
+        **_build_base_payload(args.dataset, len(samples)),
         "reports": [report_to_dict(report) for report in reports],
     }
     _write_outputs(

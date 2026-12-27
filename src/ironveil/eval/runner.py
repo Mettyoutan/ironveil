@@ -77,7 +77,6 @@ def run_threshold_sweep(
     engine_factory: Callable[[float], PrivacyEngine],
     samples: Sequence[DatasetSample],
     *,
-    mode: str = "layer1+layer2",
     warmup: int = 1,
 ) -> list[ThresholdSweepResult]:
     """Run PrivacyEngine benchmarks across multiple Layer 2 confidence thresholds."""
@@ -86,6 +85,6 @@ def run_threshold_sweep(
     results: list[ThresholdSweepResult] = []
     for threshold in validated:
         engine = engine_factory(threshold)
-        report = run_benchmark(mode, engine, samples, warmup=warmup)
+        report = run_benchmark("layer1+layer2", engine, samples, warmup=warmup)
         results.append(ThresholdSweepResult(threshold=threshold, report=report))
     return results

@@ -26,7 +26,7 @@ from ironveil.eval.metrics import (
     report_to_dict,
     sweep_result_to_dict,
 )
-from ironveil.eval.runner import run_benchmark, run_threshold_sweep
+from ironveil.eval.runner import run_benchmark, run_threshold_sweep, validate_thresholds
 
 __all__ = [
     "AggregateMetrics",
@@ -53,4 +53,5 @@ __all__ = [
     "run_benchmark",
     "run_threshold_sweep",
     "sweep_result_to_dict",
+    "validate_thresholds",
 ]
