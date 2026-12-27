@@ -263,19 +263,29 @@ def test_gliner_onnx_detector_guards_readiness_and_error_state_under_lock() -> N
     assert detector.is_ready() is False
 
 
-def test_gliner_onnx_detector_suppresses_standalone_honorifics_and_supports_ab_toggle() -> None:
-    text = "Terima kasih Pak, baik Bu. Kepada Bapak/Ibu dan Sdr. maupun Dr. harap maklum."
-    phrases = ["Pak", "Bu", "Bapak/Ibu", "Sdr.", "Dr."]
-    predictions = [
+def _build_predictions(
+    text: str,
+    phrases: Sequence[str],
+    *,
+    label: str = "person",
+    score: float = 0.85,
+) -> list[dict[str, Any]]:
+    return [
         {
             "start": text.index(phrase),
             "end": text.index(phrase) + len(phrase),
             "text": phrase,
-            "label": "person",
-            "score": 0.82,
+            "label": label,
+            "score": score,
         }
         for phrase in phrases
     ]
+
+
+def test_gliner_onnx_detector_suppresses_standalone_honorifics_and_supports_ab_toggle() -> None:
+    text = "Terima kasih Pak, baik Bu. Kepada Bapak/Ibu dan Sdr. maupun Dr. harap maklum."
+    phrases = ["Pak", "Bu", "Bapak/Ibu", "Sdr.", "Dr."]
+    predictions = _build_predictions(text, phrases, score=0.82)
 
     default_detector = GlinerOnnxDetector(
         model_loader=lambda *_args: _FakeGlinerModel(predictions=predictions),
@@ -312,16 +322,7 @@ def test_gliner_onnx_detector_suppresses_generic_roles_and_preserves_honorific_n
         "Ibu Siti Rahma",
         "Dr. Hendra Wijaya",
     ]
-    predictions = [
-        {
-            "start": text.index(phrase),
-            "end": text.index(phrase) + len(phrase),
-            "text": phrase,
-            "label": "person",
-            "score": 0.85,
-        }
-        for phrase in [*suppressed_phrases, *preserved_phrases]
-    ]
+    predictions = _build_predictions(text, [*suppressed_phrases, *preserved_phrases], score=0.85)
 
     detector = GlinerOnnxDetector(
         model_loader=lambda *_args: _FakeGlinerModel(predictions=predictions),
@@ -352,16 +353,7 @@ def test_gliner_onnx_detector_suppresses_institution_preceded_person_and_keeps_n
         "Dr. Hendra Wijaya",
         "Budi Santoso",
     ]
-    predictions = [
-        {
-            "start": text.index(phrase),
-            "end": text.index(phrase) + len(phrase),
-            "text": phrase,
-            "label": "person",
-            "score": 0.88,
-        }
-        for phrase in [*suppressed_phrases, *preserved_phrases]
-    ]
+    predictions = _build_predictions(text, [*suppressed_phrases, *preserved_phrases], score=0.88)
 
     detector = GlinerOnnxDetector(
         model_loader=lambda *_args: _FakeGlinerModel(predictions=predictions),

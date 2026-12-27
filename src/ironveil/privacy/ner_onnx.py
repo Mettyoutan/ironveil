@@ -203,8 +203,6 @@ class GlinerOnnxDetector:
         if self._postprocess:
             try:
                 spans = postprocess_neural_spans(text, spans)
-            except PrivacyEngineUnavailableError:
-                raise
             except Exception as exc:
                 error_type = type(exc).__name__
                 logger.warning("gliner_onnx_postprocess_failed error=%s", error_type)

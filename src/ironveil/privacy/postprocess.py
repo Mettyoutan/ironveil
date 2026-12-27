@@ -114,7 +114,6 @@ _GENERIC_ROLE_TOKENS: frozenset[str] = frozenset(
         "atasan",
         "bawahan",
         "anggota",
-        "tim",
         "team",
         "panitia",
         "driver",
@@ -167,11 +166,8 @@ _GENERIC_ROLE_TOKENS: frozenset[str] = frozenset(
         "pengurus",
         "pembina",
         "komisaris",
-        "dewan",
         "perwakilan",
-        "kuasa",
         "saksi",
-        "wali",
         "ahli",
         "waris",
         "pemenang",
@@ -222,12 +218,8 @@ _ROLE_MODIFIER_TOKENS: frozenset[str] = frozenset(
         "harian",
         "lepas",
         "terpilih",
-        "baru",
-        "lama",
         "aktif",
         "nonaktif",
-        "resmi",
-        "utama",
         "senior",
         "junior",
         "gudang",
@@ -386,7 +378,7 @@ def _is_suppressed_person_span(text: str, span: DetectedSpan) -> bool:
 
 
 def postprocess_neural_spans(text: str, spans: list[DetectedSpan]) -> list[DetectedSpan]:
-    """Filter and normalize Layer 2 Neural NER spans before final overlap resolution."""
+    """Filter Layer 2 Neural NER spans with deterministic guardrails before overlap resolution."""
     if not spans:
         return []
 
