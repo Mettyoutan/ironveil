@@ -13,6 +13,7 @@ from ironveil.eval.dataset import (
     DEFAULT_DATASET_PATH,
     V2_DATASET_PATH,
     V2_HOLDOUT_DATASET_PATH,
+    DatasetSample,
     DatasetValidationError,
     load_dataset,
 )
@@ -224,6 +225,70 @@ def _count_sentences(text: str) -> int:
     return len(parts)
 
 
+_LANDLINE_PREFIXES = (
+    "021",
+    "(021)",
+    "022",
+    "(022)",
+    "+62 21",
+    "+6221",
+    "031",
+    "(031)",
+    "024",
+    "(024)",
+)
+
+
+def _collect_and_validate_canonical_entities(
+    samples: list[DatasetSample],
+    *,
+    min_nik: int,
+    min_card: int,
+    min_secret: int,
+    min_person: int,
+    min_address: int,
+) -> defaultdict[str, list[str]]:
+    """Validate kebab-case IDs, span slices, Layer 1 formats, and name-only PERSON spans."""
+    assert all(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", s.sample_id) for s in samples)
+
+    values_by_entity: defaultdict[str, list[str]] = defaultdict(list)
+    for sample in samples:
+        for span in sample.spans:
+            raw = sample.text[span.start : span.end]
+            assert raw == span.text
+            values_by_entity[span.entity_type].append(raw)
+
+    assert set(values_by_entity) == _REQUIRED_ENTITY_TYPES
+
+    nik_values = values_by_entity["NIK"]
+    assert len(nik_values) >= min_nik
+    assert all(is_valid_kemendagri_nik(nik) for nik in nik_values)
+    assert any(1 <= int(nik[6:8]) <= 31 for nik in nik_values)
+    assert any(41 <= int(nik[6:8]) <= 71 for nik in nik_values)
+
+    npwp_values = values_by_entity["NPWP"]
+    assert any("." in v and "-" in v for v in npwp_values)
+    assert any(v.isdigit() and len(v) == 15 for v in npwp_values)
+
+    phone_values = values_by_entity["PHONE"]
+    assert any(re.match(r"^(?:\+62[\s-]?|62[\s-]?|0)8", v) for v in phone_values)
+    assert any(v.startswith(_LANDLINE_PREFIXES) for v in phone_values)
+
+    card_values = values_by_entity["PAYMENT_CARD"]
+    assert len(card_values) >= min_card
+    assert all(is_valid_luhn("".join(ch for ch in c if ch.isdigit())) for c in card_values)
+
+    assert len(values_by_entity["SECRET"]) >= min_secret
+
+    person_values = values_by_entity["PERSON"]
+    assert len(person_values) >= min_person
+    assert all(not _HONORIFIC_PREFIX_RE.search(p) for p in person_values)
+    assert all(not _TITLE_SUFFIX_RE.search(p) for p in person_values)
+
+    assert len(values_by_entity["ADDRESS"]) >= min_address
+    return values_by_entity
+
+
 def test_default_dataset_path_remains_v1() -> None:
     assert DEFAULT_DATASET_PATH.name == "v1_indonesian_synthetic.jsonl"
     assert V2_DATASET_PATH.name == "v2_indonesian_synthetic.jsonl"
@@ -251,58 +316,19 @@ def test_versioned_v2_synthetic_dataset_passes_loader_and_invariants() -> None:
     v2_texts = {s.text.strip() for s in v2_samples}
     assert v1_texts.isdisjoint(v2_texts)
 
-    # Descriptive scenario prefixes in sample IDs (at least two segments, kebab-case).
-    assert all(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", s.sample_id) for s in v2_samples)
-
     # Entity coverage and synthetic format validation.
-    values_by_entity: defaultdict[str, list[str]] = defaultdict(list)
-
-    for sample in v2_samples:
-        for span in sample.spans:
-            raw = sample.text[span.start : span.end]
-            assert raw == span.text
-            values_by_entity[span.entity_type].append(raw)
-
-    assert set(values_by_entity) == _REQUIRED_ENTITY_TYPES
-
-    nik_values = values_by_entity["NIK"]
-    npwp_values = values_by_entity["NPWP"]
-    phone_values = values_by_entity["PHONE"]
-    card_values = values_by_entity["PAYMENT_CARD"]
+    values_by_entity = _collect_and_validate_canonical_entities(
+        v2_samples,
+        min_nik=8,
+        min_card=4,
+        min_secret=10,
+        min_person=20,
+        min_address=15,
+    )
     person_values = values_by_entity["PERSON"]
     address_values = values_by_entity["ADDRESS"]
-    secret_values = values_by_entity["SECRET"]
 
-    # NIK: all valid Kemendagri, both male and female date encodings.
-    assert len(nik_values) >= 8
-    assert all(is_valid_kemendagri_nik(nik) for nik in nik_values)
-    assert any(1 <= int(nik[6:8]) <= 31 for nik in nik_values)
-    assert any(41 <= int(nik[6:8]) <= 71 for nik in nik_values)
-
-    # NPWP: both formatted and compact 15-digit.
-    assert any("." in v and "-" in v for v in npwp_values)
-    assert any(v.isdigit() and len(v) == 15 for v in npwp_values)
-
-    # PHONE: both mobile and landline.
-    assert any(re.match(r"^(?:\+62[\s-]?|62[\s-]?|0)8", v) for v in phone_values)
-    assert any(
-        v.startswith(
-            ("021", "(021)", "022", "(022)", "+62 21", "+6221", "031", "(031)", "024", "(024)")
-        )
-        for v in phone_values
-    )
-
-    # PAYMENT_CARD: all Luhn-valid synthetic cards.
-    assert len(card_values) >= 4
-    assert all(is_valid_luhn("".join(ch for ch in c if ch.isdigit())) for c in card_values)
-
-    # SECRET: non-empty synthetic secrets.
-    assert len(secret_values) >= 10
-
-    # PERSON: name-only (no honorifics/titles), includes lowercase, single-word, 3+ words.
-    assert len(person_values) >= 20
-    assert all(not _HONORIFIC_PREFIX_RE.search(p) for p in person_values)
-    assert all(not _TITLE_SUFFIX_RE.search(p) for p in person_values)
+    # PERSON: includes lowercase, single-word, and 3+ word names.
     assert any(p == p.lower() for p in person_values)
     assert any(len(p.split()) == 1 for p in person_values)
     assert any(len(p.split()) >= 3 for p in person_values)
@@ -321,7 +347,6 @@ def test_versioned_v2_synthetic_dataset_passes_loader_and_invariants() -> None:
     assert honorific_context_count >= 5
 
     # ADDRESS: full contiguous + partial specific (RT/RW, housing/apt, postal code, comma-less).
-    assert len(address_values) >= 15
     assert any("," in a for a in address_values)
     assert any("," not in a for a in address_values)
     assert any(re.search(r"\bRT\s*0?\d+", a, re.IGNORECASE) for a in address_values)
@@ -408,22 +433,22 @@ def test_versioned_v2_holdout_dataset_passes_loader_and_invariants() -> None:
     holdout_texts = {s.text.strip() for s in holdout_samples}
     assert holdout_texts.isdisjoint(existing_texts)
 
-    # Descriptive kebab-case sample IDs.
-    assert all(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", s.sample_id) for s in holdout_samples)
+    # Entity coverage and synthetic format validation via shared helper.
+    values_by_entity = _collect_and_validate_canonical_entities(
+        holdout_samples,
+        min_nik=4,
+        min_card=3,
+        min_secret=5,
+        min_person=12,
+        min_address=12,
+    )
+    assert len(values_by_entity["NPWP"]) >= 4
+    assert len(values_by_entity["PHONE"]) >= 4
 
     v2_values_by_entity: defaultdict[str, set[str]] = defaultdict(set)
     for sample in v2_samples:
         for span in sample.spans:
             v2_values_by_entity[span.entity_type].add(span.text.lower())
-
-    values_by_entity: defaultdict[str, list[str]] = defaultdict(list)
-    for sample in holdout_samples:
-        for span in sample.spans:
-            raw = sample.text[span.start : span.end]
-            assert raw == span.text
-            values_by_entity[span.entity_type].append(raw)
-
-    assert set(values_by_entity) == _REQUIRED_ENTITY_TYPES
 
     # Unseen positive values for PERSON, ADDRESS, and all Layer 1 entity types vs Dataset v2.
     for entity_type in _REQUIRED_ENTITY_TYPES:
@@ -431,44 +456,7 @@ def test_versioned_v2_holdout_dataset_passes_loader_and_invariants() -> None:
         overlap = holdout_lower & v2_values_by_entity[entity_type]
         assert not overlap, f"Holdout {entity_type} values overlap with Dataset v2: {overlap}"
 
-    # NIK: valid Kemendagri, male + female date encodings.
-    nik_values = values_by_entity["NIK"]
-    assert len(nik_values) >= 4
-    assert all(is_valid_kemendagri_nik(nik) for nik in nik_values)
-    assert any(1 <= int(nik[6:8]) <= 31 for nik in nik_values)
-    assert any(41 <= int(nik[6:8]) <= 71 for nik in nik_values)
-
-    # NPWP: formatted and compact 15-digit.
-    npwp_values = values_by_entity["NPWP"]
-    assert len(npwp_values) >= 4
-    assert any("." in v and "-" in v for v in npwp_values)
-    assert any(v.isdigit() and len(v) == 15 for v in npwp_values)
-
-    # PHONE: mobile and landline.
-    phone_values = values_by_entity["PHONE"]
-    assert len(phone_values) >= 4
-    assert any(re.match(r"^(?:\+62[\s-]?|62[\s-]?|0)8", v) for v in phone_values)
-    assert any(
-        v.startswith(
-            ("021", "(021)", "022", "(022)", "+62 21", "+6221", "031", "(031)", "024", "(024)")
-        )
-        for v in phone_values
-    )
-
-    # PAYMENT_CARD: Luhn-valid synthetic cards.
-    card_values = values_by_entity["PAYMENT_CARD"]
-    assert len(card_values) >= 3
-    assert all(is_valid_luhn("".join(ch for ch in c if ch.isdigit())) for c in card_values)
-
-    # SECRET: synthetic credentials.
-    assert len(values_by_entity["SECRET"]) >= 5
-
-    # PERSON: name-only spans, both with and without Indonesian honorifics in context.
-    person_values = values_by_entity["PERSON"]
-    assert len(person_values) >= 12
-    assert all(not _HONORIFIC_PREFIX_RE.search(p) for p in person_values)
-    assert all(not _TITLE_SUFFIX_RE.search(p) for p in person_values)
-
+    # PERSON: both with and without Indonesian honorifics in context.
     honorific_person_count = 0
     plain_person_count = 0
     for sample in holdout_samples:
@@ -538,5 +526,9 @@ def test_versioned_v2_holdout_hard_negatives_cover_all_failure_mode_families() -
         for t in honorific_texts
     ), "Missing honorific+role hard negative"
 
-    # 16-digit non-NIK numeric IDs present in numeric-ID hard negatives.
-    assert sum(1 for s in id_hns if re.search(r"\b\d{16}\b", s.text)) >= 4
+    # 16-digit non-NIK numeric IDs present and disjoint from Dataset v2.
+    v2_samples = load_dataset(V2_DATASET_PATH)
+    v2_16_digits = {num for s in v2_samples for num in re.findall(r"\b\d{16}\b", s.text)}
+    holdout_16_digits = {num for s in id_hns for num in re.findall(r"\b\d{16}\b", s.text)}
+    assert len(holdout_16_digits) >= 4
+    assert holdout_16_digits.isdisjoint(v2_16_digits)
