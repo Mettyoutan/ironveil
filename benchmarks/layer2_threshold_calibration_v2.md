@@ -14,7 +14,7 @@ Under IronVeil's safety-first policy (prioritizing high `PERSON` and `ADDRESS` c
    - Lowering below `0.50` (`0.20`–`0.45`) recovers only `+1.4` to `+7.3` percentage points of `ADDRESS` character recall (`0.6780`–`0.7367`) while driving Hard-Neg FPR up from `34.29%` (`12/35`) to `42.86%`–`62.86%` (`15/35`–`22/35`).
    - Raising above `0.50` (`0.55`–`0.75`) steadily erodes `ADDRESS` character recall (`0.6384` down to `0.3922`) while still failing the `<= ~10%` FPR bound (`25.71%` down to `14.29%`).
    - Reaching `<= ~10%` FPR requires `0.80` (`0.0286`, `1/35`), where `ADDRESS` character recall collapses to `0.3270` and `PERSON` recall leaks (`0.9494`).
-4. **Follow-up detector spec warranted:** Because zero-shot multilingual GLiNER exhibits structural Indonesian domain gaps that threshold tuning alone cannot resolve, a follow-up Layer 2 detector spec is needed (e.g., Milestone 4 fine-tuning on Indonesian business/PII data plus targeted post-processing).
+4. **Follow-up detector spec warranted:** Because zero-shot multilingual GLiNER exhibits structural Indonesian domain gaps that threshold tuning alone cannot resolve, a follow-up Layer 2 detector spec is needed (e.g., Milestone 4 fine-tuning on Indonesian business/**Personal Data** corpora plus targeted post-processing).
 
 ---
 
@@ -103,13 +103,13 @@ python scripts/benchmark_v1.py --dataset benchmarks/datasets/v2_indonesian_synth
 Diagnostic inspection at `threshold=0.50` shows **0/41 full `ADDRESS` misses** and **100% `PERSON` character recall**, but identifies four structural failure modes in zero-shot `gliner_multi-v2.1` that prevent a single confidence threshold from achieving both high recall and `<= ~10%` hard-negative FPR:
 
 1. **Generic Indonesian role/occupation nouns tagged as `PERSON` (high confidence `0.51–0.85`):**
-   - Accounts for 6/12 hard-negative FPs (`pemohon` 0.541, `nasabah` 0.510, `PIC` 0.755, `Seluruh karyawan tetap` 0.650, `kandidat terpilih` 0.761, `Koordinator gudang` 0.768, `penanggung jawab logistik` 0.624) plus `Peserta` (0.800) in `hn-branch-05` and non-hard-negative FPs (`Kurir` 0.848, `satpam` 0.617, `resepsionis` 0.575, `rumah sy` 0.806).
+   - Accounts for 6/12 hard-negative samples (7 spans: `pemohon` 0.541, `nasabah` 0.510, `PIC` 0.755, `Seluruh karyawan tetap` 0.650, `kandidat terpilih` 0.761, and two spans in `hn-role-08`: `Koordinator gudang` 0.768 and `penanggung jawab logistik` 0.624), plus `Peserta` (0.800) alongside `Denpasar` in `hn-branch-05` and non-hard-negative FPs (`Kurir` 0.848, `satpam` 0.617, `resepsionis` 0.575, `rumah sy` 0.806).
    - Scores overlap with or exceed legitimate `ADDRESS` spans, so raising the threshold cannot filter them without breaking address protection.
 2. **Indonesian housing/apartment prefixes dropped from `ADDRESS` spans (`670/1994` chars missed, `ADDRESS Char R = 0.6640`):**
    - GLiNER tags trailing fragments (`Blok C4`, `No. 12`, `Unit 19A`, city, postal code) while omitting complex prefixes such as `Perumahan Griya Asri`, `Cluster Taman Anggrek`, `Perum Bukit Indah`, `Komplek Puri Kencana Blok M`, `Apartemen Kalibata City Tower`, and `Apt. Taman Rasuna Tower 7`, and fragments street/RT-RW/city segments at delimiters.
    - Raising the threshold to suppress hard-negative FPs sharply degrades `ADDRESS` character recall (`0.6640` at `0.50` -> `0.4885` at `0.70` -> `0.3270` at `0.80`).
-3. **Standalone city/branch mentions and person-named institutions tagged as `ADDRESS`/`PERSON`:**
-   - Hard-negative FPs include standalone locations (`Cikarang` 0.520, `Denpasar` 0.611, `kantor pusat Jakarta` 0.665, `terminal tiga` 0.634) and institutional names containing a person's name (`Dr. Soetomo` at `0.838` in `hn-org-06`, which survives even at `0.80`), plus a 16-digit non-NIK tracking ID (`hn-id-resi-01`, `0.658`) misclassified as `ADDRESS`.
+3. **Standalone city/branch mentions, person-named institutions, and numeric IDs (remaining 6/12 hard-negative samples):**
+   - 4 standalone location/branch/facility samples (`Cikarang` 0.520, `Denpasar` 0.611, `kantor pusat Jakarta` 0.665, `terminal tiga` 0.634), 1 institutional name containing a person's name (`Dr. Soetomo` at `0.838` in `hn-org-06`, which survives even at `0.80`), and 1 16-digit non-NIK tracking ID (`hn-id-resi-01`, `0.658`) misclassified as `ADDRESS` (`6 + 4 + 1 + 1 = 12/35` hard-negative samples).
 4. **Indonesian honorifics included in `PERSON` span boundaries (`Exact R = 0.6500` vs `Char R = 1.0000`):**
    - GLiNER routinely includes prefixes (`Pak`, `Bu`, `Ibu`, `Bapak`, `Dr.`, `dr`) inside `PERSON` spans (e.g., `Pak Bambang Hermanto` instead of `Bambang Hermanto`). This preserves privacy (zero character leakage) but lowers exact-span precision and recall.
 
