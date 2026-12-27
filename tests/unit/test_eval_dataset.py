@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import pytest
@@ -211,9 +211,10 @@ _CODE_SWITCH_MARKER_RE = re.compile(
 
 def _count_sentences(text: str) -> int:
     # Split on sentence-ending punctuation followed by whitespace or end-of-string,
-    # avoiding decimal/abbreviation dots like "Jl.", "No.", "Dr.", "Rp.", "S.H.", "09.254".
+    # avoiding decimal/abbreviation dots like "Jl.", "No.", "Km.", "Dr.", "S.H.", "09.254".
     cleaned = re.sub(
-        r"\b(?:Jl|No|Kav|Dr|Prof|H|Hj|S\.H|S\.E|S\.Kom|S\.T|M\.M|M\.H|PT|CV|Kec|Kel|Kab|Blok|Lt|RT|RW|Apt|St|Tn|Ny|Sdr|Sdri|Rp)\.",
+        r"\b(?:Jl|No|Kav|Km|Dr|Prof|H|Hj|S\.H|S\.E|S\.Kom|S\.T|M\.M|M\.H|PT|CV|"
+        r"Kec|Kel|Kab|Blok|Lt|RT|RW|Apt|St|Tn|Ny|Sdr|Sdri|Rp)\.",
         "ABBR",
         text,
         flags=re.IGNORECASE,
@@ -252,36 +253,23 @@ def test_versioned_v2_synthetic_dataset_passes_loader_and_invariants() -> None:
     assert all(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", s.sample_id) for s in v2_samples)
 
     # Entity coverage and synthetic format validation.
-    entity_types_seen: set[str] = set()
-    nik_values: list[str] = []
-    npwp_values: list[str] = []
-    phone_values: list[str] = []
-    card_values: list[str] = []
-    person_values: list[str] = []
-    address_values: list[str] = []
-    secret_values: list[str] = []
+    values_by_entity: defaultdict[str, list[str]] = defaultdict(list)
 
     for sample in v2_samples:
         for span in sample.spans:
-            entity_types_seen.add(span.entity_type)
             raw = sample.text[span.start : span.end]
             assert raw == span.text
-            if span.entity_type == "NIK":
-                nik_values.append(raw)
-            elif span.entity_type == "NPWP":
-                npwp_values.append(raw)
-            elif span.entity_type == "PHONE":
-                phone_values.append(raw)
-            elif span.entity_type == "PAYMENT_CARD":
-                card_values.append(raw)
-            elif span.entity_type == "PERSON":
-                person_values.append(raw)
-            elif span.entity_type == "ADDRESS":
-                address_values.append(raw)
-            elif span.entity_type == "SECRET":
-                secret_values.append(raw)
+            values_by_entity[span.entity_type].append(raw)
 
-    assert entity_types_seen == _REQUIRED_ENTITY_TYPES
+    assert set(values_by_entity) == _REQUIRED_ENTITY_TYPES
+
+    nik_values = values_by_entity["NIK"]
+    npwp_values = values_by_entity["NPWP"]
+    phone_values = values_by_entity["PHONE"]
+    card_values = values_by_entity["PAYMENT_CARD"]
+    person_values = values_by_entity["PERSON"]
+    address_values = values_by_entity["ADDRESS"]
+    secret_values = values_by_entity["SECRET"]
 
     # NIK: all valid Kemendagri, both male and female date encodings.
     assert len(nik_values) >= 8
@@ -345,9 +333,11 @@ def test_versioned_v2_synthetic_dataset_passes_loader_and_invariants() -> None:
 def test_versioned_v2_mixed_hard_negatives_and_code_switching() -> None:
     v2_samples = load_dataset(V2_DATASET_PATH)
 
-    # Mixed: 30 samples, each 2-4 sentences combining Layer 1 and Layer 2 entities.
+    # Mixed: 30 samples, each 2-4 sentences combining Layer 1 and Layer 2 entities,
+    # with genuine variance across 2-, 3-, and 4-sentence lengths.
     mixed = [s for s in v2_samples if s.category == "mixed"]
     assert len(mixed) == 30
+    mixed_sentence_lengths: set[int] = set()
     for sample in mixed:
         types = {span.entity_type for span in sample.spans}
         assert types & _LAYER1_ENTITY_TYPES, f"{sample.sample_id} missing Layer 1 entity"
@@ -356,6 +346,8 @@ def test_versioned_v2_mixed_hard_negatives_and_code_switching() -> None:
         assert 2 <= sentence_count <= 4, (
             f"{sample.sample_id} has {sentence_count} sentences (expected 2-4)"
         )
+        mixed_sentence_lengths.add(sentence_count)
+    assert mixed_sentence_lengths == {2, 3, 4}
 
     # Hard negatives: 35 samples, all with empty spans, covering required trap classes.
     hard_negatives = [s for s in v2_samples if s.is_hard_negative]
