@@ -59,11 +59,13 @@ def _build_layer2_engine(
     model_id: str,
     model_path: Path | None,
     threshold: float,
+    postprocess: bool = True,
 ) -> DefaultPrivacyEngine:
     detector = GlinerOnnxDetector(
         model_id=model_id,
         model_path=model_path,
         threshold=threshold,
+        postprocess=postprocess,
     )
     if not detector.is_ready():
         raise _DetectorNotReadyError
@@ -117,6 +119,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Comma-separated Layer 2 confidence thresholds in [0.0, 1.0] for a "
             "multi-threshold sweep (e.g. '0.3,0.4,0.5,0.6,0.7')."
+        ),
+    )
+    parser.add_argument(
+        "--postprocess",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Enable Layer 2 deterministic post-processing guardrails (default: enabled). "
+            "Use --no-postprocess for before-vs-after A/B evaluation."
         ),
     )
     parser.add_argument(
@@ -190,6 +201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     model_id=args.model_id,
                     model_path=args.model_path,
                     threshold=threshold,
+                    postprocess=args.postprocess,
                 ),
                 samples,
                 warmup=args.warmup,
@@ -202,6 +214,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload: dict[str, object] = {
             **_build_base_payload(args.dataset, len(samples)),
             "mode": "layer1+layer2",
+            "postprocess": args.postprocess,
             "thresholds": thresholds,
             "sweep": [sweep_result_to_dict(item) for item in sweep_results],
         }
@@ -227,6 +240,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 model_id=args.model_id,
                 model_path=args.model_path,
                 threshold=args.threshold,
+                postprocess=args.postprocess,
             )
         except _DetectorNotReadyError:
             print(_DETECTOR_UNREADY_MESSAGE, file=sys.stderr)
@@ -238,6 +252,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         **_build_base_payload(args.dataset, len(samples)),
         "reports": [report_to_dict(report) for report in reports],
     }
+    if mode in ("layer1+layer2", "both"):
+        single_payload["postprocess"] = args.postprocess
     _write_outputs(
         markdown,
         single_payload,

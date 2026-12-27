@@ -425,6 +425,70 @@ def test_benchmark_cli_threshold_sweep_unready_detector_returns_nonzero(
 
 
 @pytest.mark.parametrize(
+    ("extra_args", "expected_postprocess"),
+    [
+        ([], True),
+        (["--postprocess"], True),
+        (["--no-postprocess"], False),
+    ],
+)
+def test_benchmark_cli_postprocess_flag_forwards_to_detector(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_args: list[str],
+    expected_postprocess: bool,
+) -> None:
+    seen_postprocess: list[object] = []
+
+    def _fake_detector(**kwargs: object) -> FakeNeuralNerDetector:
+        seen_postprocess.append(kwargs.get("postprocess"))
+        return FakeNeuralNerDetector(entities={"Budi Santoso": "PERSON"}, ready=True)
+
+    monkeypatch.setattr(benchmark_v1, "GlinerOnnxDetector", _fake_detector)
+
+    json_out = tmp_path / "single.json"
+    exit_code = benchmark_v1.main(
+        [
+            "--mode",
+            "layer1+layer2",
+            "--dataset",
+            str(DEFAULT_DATASET_PATH),
+            "--json-out",
+            str(json_out),
+            "--warmup",
+            "0",
+            *extra_args,
+        ]
+    )
+
+    assert exit_code == 0
+    assert seen_postprocess == [expected_postprocess]
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    assert payload["postprocess"] is expected_postprocess
+
+    seen_postprocess.clear()
+    sweep_json_out = tmp_path / "sweep.json"
+    sweep_exit = benchmark_v1.main(
+        [
+            "--dataset",
+            str(DEFAULT_DATASET_PATH),
+            "--thresholds",
+            "0.4,0.5",
+            "--json-out",
+            str(sweep_json_out),
+            "--warmup",
+            "0",
+            *extra_args,
+        ]
+    )
+
+    assert sweep_exit == 0
+    assert seen_postprocess == [expected_postprocess, expected_postprocess]
+    sweep_payload = json.loads(sweep_json_out.read_text(encoding="utf-8"))
+    assert sweep_payload["postprocess"] is expected_postprocess
+
+
+@pytest.mark.parametrize(
     "bad_argv",
     [
         ["--thresholds", ""],
