@@ -1,6 +1,6 @@
 # IronVeil
 
-A privacy, security, and cost-control gateway that sits between client applications and external language model providers so Indonesian personal data and credentials never leave organizational control unprotected.
+A privacy, security, and usage-governance gateway that sits between client applications and external language model providers so Indonesian personal data and credentials never leave organizational control unprotected.
 
 ## Language
 
@@ -63,5 +63,9 @@ _Avoid_: Fallback, safe mode, error handling
 ### Governance
 
 **Audit Record**:
-An immutable, **Personal Data**-free record capturing the privacy outcome, entity counts, routing choice, and cost metadata of a **Request**.
+An immutable, **Personal Data**-free record capturing the privacy outcome, entity counts, requested model, and token usage metadata of a **Request**.
 _Avoid_: Log, trace, history
+
+**Token Budget**:
+A monthly token usage ceiling enforced per **Tenant** across **Requests** to prevent one **Tenant** from exhausting shared **Upstream Provider** quota.
+_Avoid_: Rate limit, cost cap, spend limit, quota

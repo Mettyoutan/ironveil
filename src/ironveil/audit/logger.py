@@ -6,7 +6,6 @@ import json
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from decimal import Decimal
 from types import MappingProxyType
 from typing import Literal, Protocol
 from uuid import UUID
@@ -33,7 +32,6 @@ class AuditRecord:
     request_id: UUID
     tenant_id: UUID
     requested_model: str
-    routed_model: str
     is_streaming: bool
     outcome: AuditOutcome
     entity_counts: Mapping[str, int] = field(default_factory=dict)
@@ -42,7 +40,6 @@ class AuditRecord:
     total_latency_ms: int = 0
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
-    estimated_cost_usd: Decimal | None = None
 
     def __post_init__(self) -> None:
         counts: dict[str, int] = {}
@@ -99,18 +96,16 @@ class PostgresAuditLogger:
             request_id,
             tenant_id,
             requested_model,
-            routed_model,
             is_streaming,
             outcome,
             entity_counts,
             secrets_redacted,
             prompt_tokens,
             completion_tokens,
-            estimated_cost_usd,
             proxy_overhead_ms,
             total_latency_ms
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13)
+        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11)
     """
 
     def __init__(self, pool: asyncpg.Pool | None) -> None:
@@ -125,14 +120,12 @@ class PostgresAuditLogger:
             event.request_id,
             event.tenant_id,
             event.requested_model,
-            event.routed_model,
             event.is_streaming,
             event.outcome,
             json.dumps(dict(event.entity_counts)),
             event.secrets_redacted,
             event.prompt_tokens,
             event.completion_tokens,
-            event.estimated_cost_usd,
             event.proxy_overhead_ms,
             event.total_latency_ms,
         )

@@ -138,7 +138,6 @@ class RequestProxy:
             )
 
         requested_model = normalize_model_name(payload.get("model"))
-        routed_model = requested_model
 
         async def _record_audit(
             outcome: AuditOutcome,
@@ -156,7 +155,6 @@ class RequestProxy:
                     request_id=request_uuid,
                     tenant_id=tenant.id,
                     requested_model=requested_model,
-                    routed_model=routed_model,
                     is_streaming=is_streaming,
                     outcome=outcome,
                     entity_counts=mask.entity_counts if mask is not None else {},

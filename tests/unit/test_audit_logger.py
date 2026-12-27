@@ -22,7 +22,6 @@ def _sample_record(**overrides: Any) -> AuditRecord:
         "request_id": uuid.uuid4(),
         "tenant_id": uuid.uuid4(),
         "requested_model": "gpt-4o-mini",
-        "routed_model": "gpt-4o-mini",
         "is_streaming": False,
         "outcome": "masked",
         "entity_counts": {"NIK": 1, "PHONE": 2},
@@ -69,20 +68,18 @@ async def test_postgres_audit_logger_inserts_non_personal_data_columns() -> None
     assert len(pool.calls) == 1
     query, args = pool.calls[0]
     assert "INSERT INTO audit_logs" in query
-    assert "$7::jsonb" in query
+    assert "$6::jsonb" in query
     assert args[0] == record.request_id
     assert args[1] == record.tenant_id
     assert args[2] == "gpt-4o-mini"
-    assert args[3] == "gpt-4o-mini"
-    assert args[4] is False
-    assert args[5] == "masked"
-    assert json.loads(args[6]) == {"NIK": 1, "PHONE": 2}
-    assert args[7] == 1
+    assert args[3] is False
+    assert args[4] == "masked"
+    assert json.loads(args[5]) == {"NIK": 1, "PHONE": 2}
+    assert args[6] == 1
+    assert args[7] is None
     assert args[8] is None
-    assert args[9] is None
-    assert args[10] is None
-    assert args[11] == 4
-    assert args[12] == 120
+    assert args[9] == 4
+    assert args[10] == 120
 
 
 async def test_postgres_audit_logger_raises_when_pool_is_unavailable() -> None:

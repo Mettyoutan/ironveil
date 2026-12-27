@@ -2,7 +2,7 @@
 
 **Version:** 1.0 (Milestone 1–4 Blueprint)  
 **Stack:** Python 3.12 · FastAPI · httpx · PostgreSQL · Redis · ONNX Runtime  
-**Scope:** Drop-in OpenAI-compatible LLM reverse proxy for UU PDP (No. 27/2022) privacy masking, secret redaction, prompt security, and FinOps cost routing.
+**Scope:** Drop-in OpenAI-compatible LLM reverse proxy for UU PDP (No. 27/2022) privacy masking, secret redaction, prompt security, and per-tenant token-budget governance.
 
 ---
 
@@ -54,7 +54,6 @@ Returned on every `/v1/chat/completions` response:
 - `X-IronVeil-Entities-Masked`: Integer count of masked Personal Data spans (never values).
 - `X-IronVeil-Secrets-Redacted`: Integer count of redacted Secrets.
 - `X-IronVeil-Overhead-Ms`: Proxy ingress processing time in milliseconds.
-- `X-IronVeil-Model-Routed`: Actual upstream model used (M3 Cost Router).
 
 ### Error Contract (OpenAI-Compatible JSON)
 ```json
@@ -107,7 +106,6 @@ CREATE TABLE audit_logs (
     request_id         uuid NOT NULL UNIQUE,
     tenant_id          uuid NOT NULL REFERENCES tenants(id),
     requested_model    text NOT NULL,
-    routed_model       text NOT NULL,
     is_streaming       boolean NOT NULL,
     outcome            text NOT NULL CHECK (outcome IN (
                            'allowed',
@@ -122,7 +120,6 @@ CREATE TABLE audit_logs (
     secrets_redacted   integer NOT NULL DEFAULT 0 CHECK (secrets_redacted >= 0),
     prompt_tokens      integer CHECK (prompt_tokens IS NULL OR prompt_tokens >= 0),
     completion_tokens  integer CHECK (completion_tokens IS NULL OR completion_tokens >= 0),
-    estimated_cost_usd numeric(12, 8) CHECK (estimated_cost_usd IS NULL OR estimated_cost_usd >= 0),
     proxy_overhead_ms  integer NOT NULL CHECK (proxy_overhead_ms >= 0),
     total_latency_ms   integer NOT NULL CHECK (total_latency_ms >= 0),
     created_at         timestamptz NOT NULL DEFAULT now()
@@ -194,7 +191,6 @@ ironveil/
 │   ├── upstream/              # Module: UpstreamClient (OpenAICompatibleUpstream + Fake)
 │   ├── audit/                 # Module: AuditLogger (PostgresAuditLogger + InMemory)
 │   ├── guardrails/            # M3: Prompt Injection ONNX + Canary/Output scanner
-│   ├── router/                # M3: Cost Router (weak vs strong model selector)
 │   └── ratelimit/             # M3: Redis token-budget rate limiter
 ├── scripts/
 │   └── demo_cs_bank.py        # OpenAI SDK drop-in demo (Indonesian CS Bank scenario)
@@ -224,5 +220,5 @@ ironveil/
 | :--- | :--- | :--- |
 | **M1 (W1–2)** | Repo scaffold, Docker Compose (Redis + Postgres), Virtual Key auth, OpenAI proxy (stream & non-stream), Layer 1 (NIK/NPWP/HP/Luhn + Presidio context + Secret Scanner), Redis Ephemeral Vault, SSE `StreamRehydrator`, Postgres non-PII `audit_logs`, Fail-Closed `503`. | `pytest` proves: (a) NIK/NPWP/Luhn & hard-negative order IDs pass, (b) split SSE chunks (`"<IV_N"` + `"IK_1>"`) rehydrate cleanly, (c) detector timeout returns `503`, (d) Redis key deleted post-stream, (e) 0 raw PII in Postgres, (f) `demo_cs_bank.py` runs end-to-end via OpenAI SDK. |
 | **M2 (W3)** | Layer 2 `GLiNER` ONNX parallel adapter + thin `/inspector` UI + V1 baseline metrics (Recall, Precision, FPR, p50/p95 latency). | `pytest` + benchmark script reports V1 Recall/FPR on synthetic Indonesian dataset & proxy overhead latency. |
-| **M3 (W4)** | Prompt Injection ONNX (`DeBERTa`, `400`), Output/Canary check, per-tenant token-budget rate limiter (`429`), Cost Router. | ASR eval on 100+ injection payloads; `429` budget enforcement test; Cost Router cost-vs-quality eval. |
+| **M3 (W4)** | Prompt Injection ONNX (`DeBERTa`, `400`), Output/Canary check, per-tenant token-budget rate limiter (`429`). | ASR eval on 100+ injection payloads; `429` budget enforcement test. |
 | **M4 (W5–6)** | Fine-tune IndoBERT/GLiNER on IndoNLU + synthetic Indonesian business dataset (Colab T4) → ONNX INT8 → `BENCHMARKS.md` (V1 vs V2). | Side-by-side V1 vs V2 F1/Recall/Latency table reproduced by eval script. |

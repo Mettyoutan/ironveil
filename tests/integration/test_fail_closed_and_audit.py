@@ -70,7 +70,6 @@ def test_fail_closed_on_privacy_engine_timeout_emits_audit_and_blocks_egress(
     assert str(record.request_id) == response.headers["X-IronVeil-Request-Id"]
     assert record.tenant_id == harness.tenant.id
     assert record.requested_model == "gpt-4o-mini"
-    assert record.routed_model == "gpt-4o-mini"
     assert record.is_streaming is is_streaming
     assert record.outcome == "fail_closed"
     assert record.entity_counts == {}
@@ -183,7 +182,6 @@ def test_audit_emits_allowed_outcome_for_clean_non_streaming_request() -> None:
     assert str(record.request_id) == response.headers["X-IronVeil-Request-Id"]
     assert record.tenant_id == harness.tenant.id
     assert record.requested_model == "gpt-4o-mini"
-    assert record.routed_model == "gpt-4o-mini"
     assert record.is_streaming is False
     assert record.outcome == "allowed"
     assert record.entity_counts == {}
