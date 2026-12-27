@@ -176,6 +176,14 @@ def test_gliner_onnx_detector_prefers_local_model_path_and_autodetects_onnx_file
     assert detector.detect("") == []
 
 
+def test_gliner_onnx_detector_retains_calibrated_default_threshold() -> None:
+    fake_model = _FakeGlinerModel()
+    detector = GlinerOnnxDetector(model_loader=lambda *_args: fake_model)
+
+    assert detector.detect("Halo Budi Santoso.") == []
+    assert fake_model.calls == [("Halo Budi Santoso.", ["person", "address"], 0.5)]
+
+
 def test_gliner_onnx_detector_stays_fail_closed_when_model_load_fails() -> None:
     def failing_loader(source: str, onnx_file: str, local_only: bool) -> _FakeGlinerModel:
         raise OSError("model weights missing")
