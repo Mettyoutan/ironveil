@@ -1,13 +1,10 @@
 """Privacy Engine module for Personal Data masking and Rehydration."""
 
-from ironveil.privacy.deterministic import DeterministicIndonesianDetector
-from ironveil.privacy.engine import (
-    DefaultPrivacyEngine,
-    MaskResult,
-    PrivacyEngine,
-    rehydrate_chat_completion,
-    rehydrate_text,
-)
+from __future__ import annotations
+
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
 from ironveil.privacy.ner_onnx import (
     DEFAULT_GLINER_MODEL_ID,
     DEFAULT_GLINER_ONNX_FILE,
@@ -23,6 +20,39 @@ from ironveil.privacy.primitives import (
     SpanSource,
 )
 from ironveil.privacy.secrets import SecretDetector
+
+if TYPE_CHECKING:
+    from ironveil.privacy.deterministic import DeterministicIndonesianDetector
+    from ironveil.privacy.engine import (
+        DefaultPrivacyEngine,
+        MaskResult,
+        PrivacyEngine,
+        rehydrate_chat_completion,
+        rehydrate_text,
+    )
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "DeterministicIndonesianDetector": (
+        "ironveil.privacy.deterministic",
+        "DeterministicIndonesianDetector",
+    ),
+    "DefaultPrivacyEngine": ("ironveil.privacy.engine", "DefaultPrivacyEngine"),
+    "MaskResult": ("ironveil.privacy.engine", "MaskResult"),
+    "PrivacyEngine": ("ironveil.privacy.engine", "PrivacyEngine"),
+    "rehydrate_chat_completion": ("ironveil.privacy.engine", "rehydrate_chat_completion"),
+    "rehydrate_text": ("ironveil.privacy.engine", "rehydrate_text"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    value = getattr(import_module(module_name), attr_name)
+    globals()[name] = value
+    return value
+
 
 __all__ = [
     "DEFAULT_GLINER_MODEL_ID",

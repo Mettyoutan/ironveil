@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
 from ironveil.eval.dataset import DatasetSample
 from ironveil.eval.metrics import (
@@ -14,7 +15,9 @@ from ironveil.eval.metrics import (
     ThresholdSweepResult,
     evaluate_predictions,
 )
-from ironveil.privacy.engine import PrivacyEngine
+
+if TYPE_CHECKING:
+    from ironveil.privacy.engine import PrivacyEngine
 
 
 def run_benchmark(

@@ -501,3 +501,29 @@ def test_benchmark_prompt_injection_cli_unready_detector_and_invalid_args(
     with pytest.raises(SystemExit) as exc_info:
         benchmark_prompt_injection.main(["--thresholds", "0.5,0.5", "--warmup", "0"])
     assert exc_info.value.code == 2
+
+
+def test_benchmark_prompt_injection_cli_imports_without_proxy_runtime_deps() -> None:
+    """Colab training env installs --no-deps; benchmark CLI must not pull Presidio/proxy deps."""
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    script_path = repo_root / "scripts" / "benchmark_prompt_injection.py"
+    blocked = ("presidio_analyzer", "spacy", "fastapi", "uvicorn", "asyncpg", "redis", "gliner")
+    code = (
+        "import runpy, sys\n"
+        f"for mod in {blocked!r}:\n"
+        "    sys.modules[mod] = None\n"
+        f"sys.argv = [{str(script_path)!r}, '--help']\n"
+        f"runpy.run_path({str(script_path)!r}, run_name='__main__')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}"
+    assert "Prompt Injection" in proc.stdout
