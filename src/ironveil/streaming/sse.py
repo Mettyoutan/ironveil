@@ -1,4 +1,4 @@
-"""OpenAI-compatible SSE stream parser and Rehydration pipeline."""
+"""OpenAI-compatible SSE stream parser, output Secret Redaction, and Rehydration pipeline."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ironveil.guardrails.output_secrets import StreamSecretRedactor
+from ironveil.privacy.secrets import SecretDetector
 from ironveil.ratelimit import TokenUsage, extract_token_usage
 from ironveil.streaming.rehydrator import StreamRehydrator
 
@@ -40,12 +42,20 @@ def _build_flush_chunk(
 
 
 def _flush_pending_chunks(
+    secret_redactors: dict[int, StreamSecretRedactor],
     rehydrators: dict[int, StreamRehydrator],
+    mapping: Mapping[str, str],
+    get_rehydrator: Callable[[int], StreamRehydrator],
     last_meta: _ChunkMeta,
 ) -> list[str]:
     events: list[str] = []
-    for idx in sorted(rehydrators):
-        tail = rehydrators[idx].flush()
+    for idx in sorted(set(secret_redactors) | set(rehydrators)):
+        secret_tail = secret_redactors[idx].flush() if idx in secret_redactors else ""
+        if mapping and (secret_tail or idx in rehydrators):
+            rehydrator = get_rehydrator(idx)
+            tail = (rehydrator.feed(secret_tail) if secret_tail else "") + rehydrator.flush()
+        else:
+            tail = secret_tail
         if tail:
             events.append(_build_flush_chunk(idx, tail, last_meta))
     return events
@@ -55,15 +65,27 @@ async def rehydrate_sse_stream(
     lines: AsyncIterator[str],
     mapping: Mapping[str, str],
     *,
+    secret_detector: SecretDetector | None = None,
     on_usage: Callable[[TokenUsage], None] | None = None,
+    on_secrets_redacted: Callable[[int], None] | None = None,
 ) -> AsyncIterator[str]:
-    """Transform upstream OpenAI SSE lines into rehydrated SSE event strings.
+    """Transform upstream OpenAI SSE lines into redacted and rehydrated SSE event strings.
 
-    Each yielded item is a complete SSE event block ending with ``\\n\\n``.
+    When ``secret_detector`` is provided, output Secret Redaction runs strictly before
+    Personal Data Rehydration on every choice delta. Each yielded item is a complete SSE
+    event block ending with ``\\n\\n``.
     """
+    secret_redactors: dict[int, StreamSecretRedactor] = {}
     rehydrators: dict[int, StreamRehydrator] = {}
     last_meta = _ChunkMeta()
     done_emitted = False
+
+    def get_secret_redactor(index: int) -> StreamSecretRedactor:
+        redactor = secret_redactors.get(index)
+        if redactor is None:
+            redactor = StreamSecretRedactor(secret_detector=secret_detector)
+            secret_redactors[index] = redactor
+        return redactor
 
     def get_rehydrator(index: int) -> StreamRehydrator:
         rehydrator = rehydrators.get(index)
@@ -72,77 +94,111 @@ async def rehydrate_sse_stream(
             rehydrators[index] = rehydrator
         return rehydrator
 
-    async for raw_line in lines:
-        line = raw_line.rstrip("\r\n")
-        if not line or line.startswith(":"):
-            continue
-        if not line.startswith("data:"):
-            continue
+    def _report_secrets() -> None:
+        if on_secrets_redacted is not None:
+            total = sum(r.secrets_redacted for r in secret_redactors.values())
+            on_secrets_redacted(total)
 
-        data_str = line[5:].removeprefix(" ")
-        if data_str == "[DONE]":
-            for flush_event in _flush_pending_chunks(rehydrators, last_meta):
-                yield flush_event
-            yield "data: [DONE]\n\n"
-            done_emitted = True
-            continue
+    should_process_choices = bool(mapping) or secret_detector is not None
 
-        try:
-            chunk = json.loads(data_str)
-        except ValueError:
-            yield f"data: {data_str}\n\n"
-            continue
+    try:
+        async for raw_line in lines:
+            line = raw_line.rstrip("\r\n")
+            if not line or line.startswith(":"):
+                continue
+            if not line.startswith("data:"):
+                continue
 
-        if not isinstance(chunk, dict):
-            yield f"data: {data_str}\n\n"
-            continue
+            data_str = line[5:].removeprefix(" ")
+            if data_str == "[DONE]":
+                for flush_event in _flush_pending_chunks(
+                    secret_redactors, rehydrators, mapping, get_rehydrator, last_meta
+                ):
+                    yield flush_event
+                _report_secrets()
+                yield "data: [DONE]\n\n"
+                done_emitted = True
+                continue
 
-        chunk_id = chunk.get("id")
-        if isinstance(chunk_id, str):
-            last_meta.id = chunk_id
-        chunk_created = chunk.get("created")
-        if isinstance(chunk_created, int) and not isinstance(chunk_created, bool):
-            last_meta.created = chunk_created
-        chunk_model = chunk.get("model")
-        if isinstance(chunk_model, str):
-            last_meta.model = chunk_model
+            try:
+                chunk = json.loads(data_str)
+            except ValueError:
+                yield f"data: {data_str}\n\n"
+                continue
 
-        if on_usage is not None:
-            usage = extract_token_usage(chunk)
-            if usage is not None:
-                on_usage(usage)
+            if not isinstance(chunk, dict):
+                yield f"data: {data_str}\n\n"
+                continue
 
-        choices = chunk.get("choices")
-        if isinstance(choices, list) and mapping:
-            for choice in choices:
-                if not isinstance(choice, dict):
-                    continue
-                raw_index = choice.get("index", 0)
-                idx = (
-                    raw_index
-                    if isinstance(raw_index, int) and not isinstance(raw_index, bool)
-                    else 0
-                )
-                delta = choice.get("delta")
-                finish_reason = choice.get("finish_reason")
+            chunk_id = chunk.get("id")
+            if isinstance(chunk_id, str):
+                last_meta.id = chunk_id
+            chunk_created = chunk.get("created")
+            if isinstance(chunk_created, int) and not isinstance(chunk_created, bool):
+                last_meta.created = chunk_created
+            chunk_model = chunk.get("model")
+            if isinstance(chunk_model, str):
+                last_meta.model = chunk_model
 
-                if isinstance(delta, dict) and isinstance(delta.get("content"), str):
-                    rehydrator = get_rehydrator(idx)
-                    restored = rehydrator.feed(delta["content"])
-                    if finish_reason is not None:
-                        restored += rehydrator.flush()
-                    delta["content"] = restored
-                elif finish_reason is not None and idx in rehydrators:
-                    tail = rehydrators[idx].flush()
-                    if tail:
-                        if isinstance(delta, dict):
-                            delta["content"] = tail
+            if on_usage is not None:
+                usage = extract_token_usage(chunk)
+                if usage is not None:
+                    on_usage(usage)
+
+            choices = chunk.get("choices")
+            if isinstance(choices, list) and should_process_choices:
+                for choice in choices:
+                    if not isinstance(choice, dict):
+                        continue
+                    raw_index = choice.get("index", 0)
+                    idx = (
+                        raw_index
+                        if isinstance(raw_index, int) and not isinstance(raw_index, bool)
+                        else 0
+                    )
+                    delta = choice.get("delta")
+                    finish_reason = choice.get("finish_reason")
+
+                    if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                        text = delta["content"]
+                        if secret_detector is not None:
+                            redactor = get_secret_redactor(idx)
+                            text = redactor.feed(text)
+                            if finish_reason is not None:
+                                text += redactor.flush()
+                        if mapping:
+                            rehydrator = get_rehydrator(idx)
+                            text = rehydrator.feed(text) if text else ""
+                            if finish_reason is not None:
+                                text += rehydrator.flush()
+                        delta["content"] = text
+                    elif finish_reason is not None and (
+                        idx in secret_redactors or idx in rehydrators
+                    ):
+                        secret_tail = (
+                            secret_redactors[idx].flush() if idx in secret_redactors else ""
+                        )
+                        if mapping and (secret_tail or idx in rehydrators):
+                            rehydrator = get_rehydrator(idx)
+                            tail = (
+                                rehydrator.feed(secret_tail) if secret_tail else ""
+                            ) + rehydrator.flush()
                         else:
-                            choice["delta"] = {"content": tail}
+                            tail = secret_tail
+                        if tail:
+                            if isinstance(delta, dict):
+                                delta["content"] = tail
+                            else:
+                                choice["delta"] = {"content": tail}
 
-        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
 
-    if not done_emitted:
-        for flush_event in _flush_pending_chunks(rehydrators, last_meta):
-            yield flush_event
-        yield "data: [DONE]\n\n"
+        if not done_emitted:
+            for flush_event in _flush_pending_chunks(
+                secret_redactors, rehydrators, mapping, get_rehydrator, last_meta
+            ):
+                yield flush_event
+            _report_secrets()
+            yield "data: [DONE]\n\n"
+    finally:
+        _report_secrets()

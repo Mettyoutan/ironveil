@@ -24,12 +24,14 @@ from ironveil.guardrails import (
     PromptInjectionDetector,
     PromptInjectionUnavailableError,
     extract_non_system_message_texts,
+    redact_chat_completion_secrets,
 )
 from ironveil.privacy import (
     MaskResult,
     PrivacyEngine,
     PrivacyEngineUnavailableError,
     SecretBlockedError,
+    SecretDetector,
     rehydrate_chat_completion,
 )
 from ironveil.ratelimit import (
@@ -118,6 +120,7 @@ class RequestProxy:
         audit_logger: AuditLogger,
         token_budget_store: TokenBudgetStore | None = None,
         prompt_injection_detector: PromptInjectionDetector | None = None,
+        output_secret_detector: SecretDetector | None = None,
         privacy_timeout_seconds: float = 5.0,
         budget_timeout_seconds: float = 2.0,
         prompt_injection_timeout_seconds: float = 2.0,
@@ -129,6 +132,7 @@ class RequestProxy:
         self._audit_logger = audit_logger
         self._token_budget_store = token_budget_store
         self._prompt_injection_detector = prompt_injection_detector
+        self._output_secret_detector = output_secret_detector or SecretDetector()
         self._privacy_timeout_seconds = privacy_timeout_seconds
         self._budget_timeout_seconds = budget_timeout_seconds
         self._prompt_injection_timeout_seconds = prompt_injection_timeout_seconds
@@ -180,6 +184,7 @@ class RequestProxy:
             outcome: AuditOutcome,
             *,
             mask: MaskResult | None = None,
+            egress_secrets_redacted: int = 0,
             overhead_ms: int | None = None,
             usage: TokenUsage | None = None,
         ) -> None:
@@ -196,7 +201,9 @@ class RequestProxy:
                     is_streaming=is_streaming,
                     outcome=outcome,
                     entity_counts=mask.entity_counts if mask is not None else {},
-                    secrets_redacted=mask.secrets_redacted if mask is not None else 0,
+                    secrets_redacted=(
+                        (mask.secrets_redacted if mask is not None else 0) + egress_secrets_redacted
+                    ),
                     proxy_overhead_ms=recorded_overhead_ms,
                     total_latency_ms=total_latency_ms,
                     prompt_tokens=usage.prompt_tokens if usage is not None else None,
@@ -493,10 +500,15 @@ class RequestProxy:
                 stream_completed = False
                 stream_outcome: AuditOutcome = default_success_outcome
                 captured_usage: TokenUsage | None = None
+                egress_secrets_redacted = 0
 
                 def _on_stream_usage(usage: TokenUsage) -> None:
                     nonlocal captured_usage
                     captured_usage = usage
+
+                def _on_egress_secrets(count: int) -> None:
+                    nonlocal egress_secrets_redacted
+                    egress_secrets_redacted = count
 
                 async def _cleanup_stream_resources() -> None:
                     nonlocal stream_cleaned, captured_usage
@@ -514,9 +526,15 @@ class RequestProxy:
                             try:
                                 await _handle_token_usage(captured_usage, log_missing=True)
                             finally:
+                                final_outcome: AuditOutcome = (
+                                    "masked"
+                                    if stream_outcome == "allowed" and egress_secrets_redacted > 0
+                                    else stream_outcome
+                                )
                                 await _record_audit(
-                                    stream_outcome,
+                                    final_outcome,
                                     mask=mask_result,
+                                    egress_secrets_redacted=egress_secrets_redacted,
                                     overhead_ms=stream_overhead_ms,
                                     usage=captured_usage,
                                 )
@@ -527,7 +545,9 @@ class RequestProxy:
                         async for event in rehydrate_sse_stream(
                             upstream_result.lines,
                             stored_mapping,
+                            secret_detector=self._output_secret_detector,
                             on_usage=_on_stream_usage,
+                            on_secrets_redacted=_on_egress_secrets,
                         ):
                             yield event
                         stream_completed = True
@@ -553,7 +573,9 @@ class RequestProxy:
             except UpstreamError as exc:
                 return await _handle_upstream_error(exc, overhead_ms=ingress_overhead_ms)
 
+            is_upstream_error = upstream_response.status_code >= 400
             vault_get_seconds = 0.0
+            stored_mapping = {}
             if vault_used:
                 vault_get_started = time.perf_counter()
                 try:
@@ -565,17 +587,34 @@ class RequestProxy:
                         overhead_ms=int((ingress_overhead_seconds + vault_get_seconds) * 1000),
                     )
                 vault_get_seconds = max(0.0, time.perf_counter() - vault_get_started)
-                response_payload = rehydrate_chat_completion(
+
+            if is_upstream_error:
+                base_payload = upstream_response.payload
+                non_stream_egress_secrets = 0
+            else:
+                redaction = redact_chat_completion_secrets(
                     upstream_response.payload,
+                    secret_detector=self._output_secret_detector,
+                )
+                base_payload = redaction.payload
+                non_stream_egress_secrets = redaction.secrets_redacted
+
+            if vault_used:
+                response_payload = rehydrate_chat_completion(
+                    base_payload,
                     stored_mapping,
                 )
             else:
-                response_payload = upstream_response.payload
+                response_payload = base_payload
 
             total_overhead_ms = int((ingress_overhead_seconds + vault_get_seconds) * 1000)
-            is_upstream_error = upstream_response.status_code >= 400
             non_stream_outcome: AuditOutcome = (
-                "upstream_error" if is_upstream_error else default_success_outcome
+                "upstream_error"
+                if is_upstream_error
+                else resolve_success_outcome(
+                    total_entities_masked=entities_masked,
+                    secrets_redacted=secrets_redacted + non_stream_egress_secrets,
+                )
             )
             response_usage = (
                 None if is_upstream_error else extract_token_usage(upstream_response.payload)
@@ -584,6 +623,7 @@ class RequestProxy:
             await _record_audit(
                 non_stream_outcome,
                 mask=mask_result,
+                egress_secrets_redacted=non_stream_egress_secrets,
                 overhead_ms=total_overhead_ms,
                 usage=response_usage,
             )
