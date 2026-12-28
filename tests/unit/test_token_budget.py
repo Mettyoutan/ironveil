@@ -111,8 +111,8 @@ async def test_redis_token_budget_store_uses_incrby_and_35_day_ttl() -> None:
             self._ops.append(("incrby", (name, amount)))
             return self
 
-        def expire(self, name: str, time: int) -> FakePipeline:
-            self._ops.append(("expire", (name, time)))
+        def expire(self, name: str, time: int, *, nx: bool = False) -> FakePipeline:
+            self._ops.append(("expire", (name, time, nx)))
             return self
 
         async def execute(self) -> list[Any]:
@@ -123,9 +123,12 @@ async def test_redis_token_budget_store_uses_incrby_and_35_day_ttl() -> None:
                     self._store[key] = self._store.get(key, 0) + amount
                     results.append(self._store[key])
                 elif op == "expire":
-                    key, ttl = args
-                    self._ttls[key] = ttl
-                    results.append(True)
+                    key, ttl, nx = args
+                    if not nx or key not in self._ttls:
+                        self._ttls[key] = ttl
+                        results.append(True)
+                    else:
+                        results.append(False)
             return results
 
     class FakeRedis:

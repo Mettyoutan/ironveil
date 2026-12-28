@@ -59,6 +59,9 @@ Returned on every `/v1/chat/completions` response:
 - `X-IronVeil-Secrets-Redacted`: Integer count of redacted Secrets.
 - `X-IronVeil-Overhead-Ms`: Proxy ingress processing time in milliseconds.
 
+Additional error-specific headers:
+- `Retry-After`: Integer seconds until the next UTC month boundary, returned only on `HTTP 429` (`token_budget_exceeded`).
+
 ### Error Contract (OpenAI-Compatible JSON)
 ```json
 {

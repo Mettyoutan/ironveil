@@ -434,7 +434,7 @@ class RequestProxy:
             ingress_overhead_ms = int(ingress_overhead_seconds * 1000)
 
             if is_streaming:
-                if sanitized_payload.get("stream_options") is None:
+                if "stream_options" not in sanitized_payload:
                     stream_payload: dict[str, Any] = {
                         **sanitized_payload,
                         "stream_options": {"include_usage": True},
@@ -490,6 +490,7 @@ class RequestProxy:
 
                 stream_overhead_ms = int((ingress_overhead_seconds + vault_get_seconds) * 1000)
                 stream_cleaned = False
+                stream_completed = False
                 stream_outcome: AuditOutcome = default_success_outcome
                 captured_usage: TokenUsage | None = None
 
@@ -498,10 +499,12 @@ class RequestProxy:
                     captured_usage = usage
 
                 async def _cleanup_stream_resources() -> None:
-                    nonlocal stream_cleaned
+                    nonlocal stream_cleaned, captured_usage
                     if stream_cleaned:
                         return
                     stream_cleaned = True
+                    if not stream_completed:
+                        captured_usage = None
                     try:
                         await upstream_result.aclose()
                     finally:
@@ -519,7 +522,7 @@ class RequestProxy:
                                 )
 
                 async def _event_stream() -> AsyncIterator[str]:
-                    nonlocal stream_outcome, captured_usage
+                    nonlocal stream_outcome, captured_usage, stream_completed
                     try:
                         async for event in rehydrate_sse_stream(
                             upstream_result.lines,
@@ -527,6 +530,7 @@ class RequestProxy:
                             on_usage=_on_stream_usage,
                         ):
                             yield event
+                        stream_completed = True
                     except Exception:
                         stream_outcome = "upstream_error"
                         captured_usage = None

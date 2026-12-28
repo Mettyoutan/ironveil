@@ -197,7 +197,7 @@ class RedisTokenBudgetStore:
         try:
             pipe = client.pipeline()
             pipe.incrby(key, tokens)
-            pipe.expire(key, self._ttl_seconds)
+            pipe.expire(key, self._ttl_seconds, nx=True)
             results = await pipe.execute()
             return int(results[0])
         except Exception as exc:

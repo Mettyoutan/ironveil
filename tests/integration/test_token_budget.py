@@ -158,7 +158,7 @@ def test_http_429_when_monthly_budget_reached_skips_privacy_and_upstream() -> No
     assert body["error"]["code"] == "token_budget_exceeded"
     assert body["error"]["type"] == "ironveil_error"
     retry_after = int(resp.headers["Retry-After"])
-    assert retry_after >= 1
+    assert 1 <= retry_after <= 31 * 86400
     assert privacy_called is False
     assert bundle.upstream.received_payloads == []
     assert len(bundle.audit.records) == 1
@@ -220,12 +220,27 @@ def test_http_tenant_without_budget_is_never_rate_limited_but_audits_usage() -> 
 def test_http_aborted_stream_leaves_tokens_none_and_warns(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    increment_calls = 0
+
+    class SpyBudgetStore(InMemoryTokenBudgetStore):
+        async def increment_usage(
+            self,
+            tenant_id: uuid.UUID,
+            tokens: int,
+            *,
+            now: datetime | None = None,
+        ) -> int:
+            nonlocal increment_calls
+            increment_calls += 1
+            return await super().increment_usage(tenant_id, tokens, now=now)
+
     async def _aborted_stream(_payload: dict[str, Any]) -> AsyncIterator[str]:
         yield sse_data_line("Halo ")
         raise UpstreamError("connection reset")
 
     bundle = build_test_app(
         monthly_token_budget=500,
+        token_budget_store=SpyBudgetStore(),
         upstream=FakeUpstream(stream_factory=_aborted_stream),
     )
 
@@ -245,8 +260,95 @@ def test_http_aborted_stream_leaves_tokens_none_and_warns(
     ):
         _ = "".join(resp.iter_text())
 
+    assert increment_calls == 0
     assert len(bundle.audit.records) == 1
     assert bundle.audit.records[0].outcome == "upstream_error"
+    assert bundle.audit.records[0].prompt_tokens is None
+    assert bundle.audit.records[0].completion_tokens is None
+    assert "token_usage_missing" in caplog.text
+
+
+@pytest.mark.parametrize("is_streaming", [False, True])
+@pytest.mark.parametrize(
+    "bad_usage",
+    [None, {"prompt_tokens": -5, "completion_tokens": 2}, "invalid"],
+)
+def test_http_missing_or_invalid_usage_skips_incrby_and_warns(
+    is_streaming: bool,
+    bad_usage: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    increment_calls = 0
+
+    class SpyBudgetStore(InMemoryTokenBudgetStore):
+        async def increment_usage(
+            self,
+            tenant_id: uuid.UUID,
+            tokens: int,
+            *,
+            now: datetime | None = None,
+        ) -> int:
+            nonlocal increment_calls
+            increment_calls += 1
+            return await super().increment_usage(tenant_id, tokens, now=now)
+
+    if is_streaming:
+        bad_chunk = {
+            "id": "chatcmpl-sse-bad-usage",
+            "object": "chat.completion.chunk",
+            "created": 1735128000,
+            "model": "gpt-4o-mini",
+            "choices": [],
+            "usage": bad_usage,
+        }
+        upstream = FakeUpstream(
+            stream_lines=[
+                sse_data_line("Halo."),
+                f"data: {json.dumps(bad_chunk)}",
+                "data: [DONE]",
+            ]
+        )
+    else:
+        payload = sample_completion("Halo.")
+        if bad_usage is None:
+            payload.pop("usage", None)
+        else:
+            payload["usage"] = bad_usage
+        upstream = FakeUpstream(response=UpstreamResponse(status_code=200, payload=payload))
+
+    bundle = build_test_app(
+        monthly_token_budget=500,
+        token_budget_store=SpyBudgetStore(),
+        upstream=upstream,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="ironveil"), TestClient(bundle.app) as client:
+        if is_streaming:
+            with client.stream(
+                "POST",
+                "/v1/chat/completions",
+                headers=bundle.auth_headers,
+                json={
+                    "model": "gpt-4o-mini",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "Halo"}],
+                },
+            ) as resp:
+                assert resp.status_code == 200
+                _ = "".join(resp.iter_text())
+        else:
+            resp = client.post(
+                "/v1/chat/completions",
+                headers=bundle.auth_headers,
+                json={
+                    "model": "gpt-4o-mini",
+                    "messages": [{"role": "user", "content": "Halo"}],
+                },
+            )
+            assert resp.status_code == 200
+
+    assert increment_calls == 0
+    assert len(bundle.audit.records) == 1
     assert bundle.audit.records[0].prompt_tokens is None
     assert bundle.audit.records[0].completion_tokens is None
     assert "token_usage_missing" in caplog.text

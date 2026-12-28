@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     upstream_timeout_seconds: float = 60.0
 
     privacy_timeout_seconds: float = 5.0
-    budget_timeout_seconds: float = 2.0
+    budget_timeout_seconds: float = Field(default=2.0, gt=0.0)
 
     ner_onnx_enabled: bool = False
     ner_onnx_model_id: str = "onnx-community/gliner_multi-v2.1"
