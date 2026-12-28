@@ -140,7 +140,7 @@ def run_training(
         ignore_mismatched_sizes=True,
     )
     if config.gradient_checkpointing:
-        model.gradient_checkpointing_enable()
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     def _tokenize(batch: dict[str, list[Any]]) -> Any:
         return tokenizer(

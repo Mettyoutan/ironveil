@@ -323,7 +323,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--repo-id",
-        default="Mettyoutan/ironveil-mdeberta-v3-prompt-injection-v2",
+        default="Metiutan/ironveil-mdeberta-v3-prompt-injection-v2",
         help="Hugging Face repository ID used for the model card and --push-to-hub.",
     )
     parser.add_argument(

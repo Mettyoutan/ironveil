@@ -37,6 +37,6 @@ uv run python -m training.prompt_injection.leakage \
 
 ```bash
 uv run --extra ner python scripts/benchmark_prompt_injection.py \
-  --model-id Mettyoutan/ironveil-mdeberta-v3-prompt-injection-v2 \
+  --model-id Metiutan/ironveil-mdeberta-v3-prompt-injection-v2 \
   --thresholds "0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,0.95"
 ```

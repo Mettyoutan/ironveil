@@ -74,12 +74,12 @@ def test_validate_exported_artifact_dir_rejects_missing_onnx_or_tokenizer(tmp_pa
 
 def test_build_model_card_includes_metadata_and_ironveil_usage() -> None:
     card = build_model_card(
-        repo_id="Mettyoutan/ironveil-mdeberta-v3-prompt-injection-v2",
+        repo_id="Metiutan/ironveil-mdeberta-v3-prompt-injection-v2",
         base_model="microsoft/mdeberta-v3-base",
         train_summary={"best_val_metrics": {"f1": 0.985, "asr": 0.015, "benign_fpr": 0.01}},
     )
 
     assert "license: mit" in card
     assert "base_model: microsoft/mdeberta-v3-base" in card
-    assert "PROMPT_INJECTION_MODEL_ID=Mettyoutan/ironveil-mdeberta-v3-prompt-injection-v2" in card
+    assert "PROMPT_INJECTION_MODEL_ID=Metiutan/ironveil-mdeberta-v3-prompt-injection-v2" in card
     assert "onnx/model.onnx" in card
