@@ -38,14 +38,14 @@ packages = ["src/ironveil"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["scripts"]
+pythonpath = ["scripts", "."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["src", "tests", "scripts"]
+src = ["src", "tests", "scripts", "."]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "BLE"]
@@ -55,8 +55,8 @@ select = ["E", "F", "I", "UP", "B", "SIM", "BLE"]
 
 [tool.mypy]
 python_version = "3.12"
-files = ["src", "tests", "scripts"]
-mypy_path = ["src", "scripts"]
+files = ["src", "tests", "scripts", "training"]
+mypy_path = ["src", "scripts", "."]
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]

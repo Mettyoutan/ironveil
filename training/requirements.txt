@@ -1,0 +1,14 @@
+# Isolated training dependencies for IronVeil Milestone 4 (Colab T4 / GPU environment).
+# Intentionally separated from root pyproject.toml so the runtime proxy package stays lightweight.
+torch>=2.4.0
+transformers>=4.46.0,<5.0.0
+datasets>=3.0.0
+accelerate>=1.0.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+numpy>=1.26.0
+scikit-learn>=1.5.0
+onnx>=1.16.0
+onnxscript>=0.1.0
+onnxruntime>=1.20.0
+huggingface-hub>=0.26.0

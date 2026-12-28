@@ -29,3 +29,13 @@ docs/FAQ.md
 docs/show-me-ironveil-decisions.html
 docs/show-me-security-and-flow.html
 docs/learn/
+
+# Training outputs & raw model weight binaries (never commit to Git)
+training/artifacts/
+training/data/
+*.onnx
+*.onnx.data
+*.safetensors
+*.bin
+*.pt
+*.ckpt
