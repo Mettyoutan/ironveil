@@ -125,7 +125,7 @@ class GlinerOnnxDetector:
 
         try:
             self._model = loader(source, self._onnx_model_file, local_files_only)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             self._error_type = type(exc).__name__
             logger.warning(
                 "gliner_onnx_load_failed source=%s local_only=%s error=%s",

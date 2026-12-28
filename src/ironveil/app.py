@@ -177,7 +177,7 @@ def create_app(
                     command_timeout=cfg.readiness_timeout_seconds,
                     timeout=cfg.readiness_timeout_seconds,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning("postgres pool unavailable at startup: %s", type(exc).__name__)
 
             instance.state.pg_pool = pg_pool
@@ -304,7 +304,7 @@ def create_app(
         for name, probe in checks.items():
             try:
                 ok = await asyncio.wait_for(probe(), timeout=cfg.readiness_timeout_seconds)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "readiness probe failed component=%s error=%s",
                     name,
@@ -334,7 +334,7 @@ def create_app(
         authenticator: TenantAuthenticator = app.state.authenticator
         try:
             tenant = await authenticator.authenticate(authorization)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "tenant_auth_store_error request_id=%s error=%s",
                 request_id,

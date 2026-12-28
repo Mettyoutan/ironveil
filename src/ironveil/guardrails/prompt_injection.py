@@ -258,7 +258,7 @@ class OnnxPromptInjectionDetector:
 
         try:
             self._runner = loader(source, self._onnx_model_file, local_files_only)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             self._error_type = type(exc).__name__
             logger.warning(
                 "prompt_injection_onnx_load_failed source=%s local_only=%s error=%s",

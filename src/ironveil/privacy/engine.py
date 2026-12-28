@@ -182,7 +182,7 @@ class DefaultPrivacyEngine:
             return True
         try:
             return bool(self._neural_detector.is_ready())
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "privacy_engine_readiness_check_failed error=%s",
                 type(exc).__name__,

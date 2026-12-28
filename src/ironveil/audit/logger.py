@@ -135,7 +135,7 @@ async def emit_audit_record(audit_logger: AuditLogger, event: AuditRecord) -> No
     """Persist an Audit Record best-effort; never fail a protected Request on audit error."""
     try:
         await audit_logger.record(event)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.error(
             "audit_record_persist_failed request_id=%s tenant_id=%s outcome=%s error=%s",
             event.request_id,

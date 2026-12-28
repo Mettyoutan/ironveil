@@ -236,7 +236,7 @@ class RequestProxy:
                     ),
                     timeout=self._budget_timeout_seconds,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "token_budget_increment_failed request_id=%s tenant_id=%s error=%s",
                     active_request_id,
@@ -251,7 +251,7 @@ class RequestProxy:
                     self._token_budget_store.get_usage(tenant.id, now=budget_now),
                     timeout=self._budget_timeout_seconds,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "token_budget_check_failed request_id=%s tenant_id=%s error=%s",
                     active_request_id,
@@ -281,7 +281,7 @@ class RequestProxy:
                     ),
                     timeout=self._prompt_injection_timeout_seconds,
                 )
-            except (TimeoutError, PromptInjectionUnavailableError, Exception) as exc:
+            except (TimeoutError, PromptInjectionUnavailableError, Exception) as exc:  # noqa: BLE001
                 logger.warning(
                     "prompt_injection_failed request_id=%s tenant_id=%s error=%s",
                     active_request_id,
@@ -345,7 +345,7 @@ class RequestProxy:
                     message=str(exc),
                     overhead_ms=overhead_ms,
                 )
-            except (TimeoutError, PrivacyEngineUnavailableError, Exception) as exc:
+            except (TimeoutError, PrivacyEngineUnavailableError, Exception) as exc:  # noqa: BLE001
                 logger.warning(
                     "privacy_engine_failed request_id=%s tenant_id=%s error=%s",
                     active_request_id,
@@ -380,7 +380,7 @@ class RequestProxy:
                 return
             try:
                 await self._vault.delete(active_request_id)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "ephemeral_vault_cleanup_failed request_id=%s tenant_id=%s error=%s",
                     active_request_id,
@@ -434,7 +434,7 @@ class RequestProxy:
             if vault_used:
                 try:
                     await self._vault.put(active_request_id, mask_result.mapping)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     return await _fail_closed_vault(exc, overhead_ms=_elapsed_ms(started))
 
             ingress_overhead_seconds = max(0.0, time.perf_counter() - started)
@@ -473,11 +473,11 @@ class RequestProxy:
                     vault_get_started = time.perf_counter()
                     try:
                         stored_mapping = await self._vault.get(active_request_id)
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001
                         vault_get_seconds = max(0.0, time.perf_counter() - vault_get_started)
                         try:
                             await upstream_result.aclose()
-                        except Exception as close_exc:
+                        except Exception as close_exc:  # noqa: BLE001
                             logger.warning(
                                 "upstream_stream_close_failed request_id=%s tenant_id=%s error=%s",
                                 active_request_id,
@@ -583,7 +583,7 @@ class RequestProxy:
                 vault_get_started = time.perf_counter()
                 try:
                     stored_mapping = await self._vault.get(active_request_id)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     vault_get_seconds = max(0.0, time.perf_counter() - vault_get_started)
                     return await _fail_closed_vault(
                         exc,

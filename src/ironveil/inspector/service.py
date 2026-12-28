@@ -189,7 +189,7 @@ class InspectorService:
                 code="secret_blocked",
                 message=str(exc),
             )
-        except (TimeoutError, PrivacyEngineUnavailableError, Exception) as exc:
+        except (TimeoutError, PrivacyEngineUnavailableError, Exception) as exc:  # noqa: BLE001
             logger.warning(
                 "inspector_privacy_engine_failed request_id=%s error=%s",
                 active_request_id,
