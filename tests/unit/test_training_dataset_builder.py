@@ -6,6 +6,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
+from training.prompt_injection._io import iter_jsonl_objects
 from training.prompt_injection.build_dataset import (
     DatasetRow,
     build_hybrid_dataset,
@@ -174,3 +175,13 @@ def test_build_dataset_cli_fails_nonzero_when_extra_input_leaks_frozen_benchmark
 
     assert exit_code != 0
     assert not (tmp_path / "out" / "train.jsonl").exists()
+
+
+def test_iter_jsonl_objects_preserves_unicode_line_separators(tmp_path: Path) -> None:
+    jsonl_path = tmp_path / "unicode_sep.jsonl"
+    row = {"id": "pub-1", "text": "Line one\u2028Line two\u2029Next\x85end", "label": 1}
+    jsonl_path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    parsed = list(iter_jsonl_objects(jsonl_path))
+
+    assert parsed == [(1, row)]

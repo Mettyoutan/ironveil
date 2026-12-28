@@ -25,14 +25,15 @@ def iter_jsonl_objects(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
     """Yield `(line_no, json_object)` for every non-empty line in a JSONL file."""
     if not path.is_file():
         raise FileNotFoundError(f"JSONL file not found: {path}")
-    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        line = raw_line.strip()
-        if not line:
-            continue
-        row = json.loads(line)
-        if not isinstance(row, dict):
-            raise ValueError(f"{path}:{line_no} must be a JSON object.")
-        yield line_no, row
+    with path.open(encoding="utf-8") as handle:
+        for line_no, raw_line in enumerate(handle, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError(f"{path}:{line_no} must be a JSON object.")
+            yield line_no, row
 
 
 def extract_text_field(row: Mapping[str, Any], path: Path, line_no: int) -> str:
