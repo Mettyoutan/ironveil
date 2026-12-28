@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ironveil.ratelimit import TokenUsage, extract_token_usage
 from ironveil.streaming.rehydrator import StreamRehydrator
 
 
@@ -53,6 +54,8 @@ def _flush_pending_chunks(
 async def rehydrate_sse_stream(
     lines: AsyncIterator[str],
     mapping: Mapping[str, str],
+    *,
+    on_usage: Callable[[TokenUsage], None] | None = None,
 ) -> AsyncIterator[str]:
     """Transform upstream OpenAI SSE lines into rehydrated SSE event strings.
 
@@ -103,6 +106,11 @@ async def rehydrate_sse_stream(
         chunk_model = chunk.get("model")
         if isinstance(chunk_model, str):
             last_meta.model = chunk_model
+
+        if on_usage is not None:
+            usage = extract_token_usage(chunk)
+            if usage is not None:
+                on_usage(usage)
 
         choices = chunk.get("choices")
         if isinstance(choices, list) and mapping:

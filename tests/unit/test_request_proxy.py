@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -20,6 +22,7 @@ from ironveil.proxy import (
     ProxyStreamOutcome,
     RequestProxy,
 )
+from ironveil.ratelimit import InMemoryTokenBudgetStore, TokenBudgetError
 from ironveil.upstream import FakeUpstream, UpstreamError, UpstreamResponse
 from ironveil.vault import InMemoryVault, VaultError
 
@@ -75,7 +78,11 @@ class _StubPrivacyEngine:
         )
 
 
-def _make_tenant(*, strict_block_secrets: bool = False) -> Tenant:
+def _make_tenant(
+    *,
+    strict_block_secrets: bool = False,
+    monthly_token_budget: int | None = None,
+) -> Tenant:
     return Tenant(
         id=uuid.uuid4(),
         name="Proxy Seam Tenant",
@@ -83,6 +90,7 @@ def _make_tenant(*, strict_block_secrets: bool = False) -> Tenant:
         api_key_prefix="iv_live_test",
         is_active=True,
         strict_block_secrets=strict_block_secrets,
+        monthly_token_budget=monthly_token_budget,
     )
 
 
@@ -657,3 +665,321 @@ async def test_proxy_best_effort_audit_failure_does_not_fail_response(
         assert isinstance(outcome, ProxyJsonOutcome)
         assert _SYNTHETIC_NIK in outcome.payload["choices"][0]["message"]["content"]
     assert vault.active_keys == []
+
+
+def _sse_usage_line(prompt_tokens: int, completion_tokens: int) -> str:
+    chunk = {
+        "id": "chatcmpl-proxy-stream",
+        "object": "chat.completion.chunk",
+        "created": 1735128000,
+        "model": "gpt-4o-mini",
+        "choices": [],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+    }
+    return f"data: {json.dumps(chunk)}"
+
+
+async def test_proxy_non_streaming_records_token_usage_and_increments_budget() -> None:
+    now = datetime(2026, 6, 15, 10, 0, tzinfo=UTC)
+    budget_store = InMemoryTokenBudgetStore()
+    audit = InMemoryAuditLogger()
+    payload_with_usage = {
+        **_sample_completion("Halo."),
+        "usage": {"prompt_tokens": 40, "completion_tokens": 25, "total_tokens": 65},
+    }
+    upstream = FakeUpstream(response=UpstreamResponse(status_code=200, payload=payload_with_usage))
+    proxy = RequestProxy(
+        privacy_engine=_StubPrivacyEngine(),
+        ephemeral_vault=InMemoryVault(),
+        upstream_client=upstream,
+        audit_logger=audit,
+        token_budget_store=budget_store,
+        clock=lambda: now,
+    )
+    tenant = _make_tenant(monthly_token_budget=1000)
+
+    outcome = await proxy.execute(
+        tenant=tenant,
+        payload={
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "Halo"}],
+        },
+    )
+
+    assert isinstance(outcome, ProxyJsonOutcome)
+    assert outcome.status_code == 200
+    assert len(audit.records) == 1
+    assert audit.records[0].prompt_tokens == 40
+    assert audit.records[0].completion_tokens == 25
+    assert await budget_store.get_usage(tenant.id, now=now) == 65
+
+
+async def test_proxy_streaming_injects_stream_options_and_records_sse_usage() -> None:
+    now = datetime(2026, 6, 15, 10, 0, tzinfo=UTC)
+    budget_store = InMemoryTokenBudgetStore()
+    audit = InMemoryAuditLogger()
+    upstream = FakeUpstream(
+        stream_lines=[
+            _sse_data_line("Halo "),
+            _sse_data_line("dunia."),
+            _sse_usage_line(30, 12),
+            "data: [DONE]",
+        ]
+    )
+    proxy = RequestProxy(
+        privacy_engine=_StubPrivacyEngine(),
+        ephemeral_vault=InMemoryVault(),
+        upstream_client=upstream,
+        audit_logger=audit,
+        token_budget_store=budget_store,
+        clock=lambda: now,
+    )
+    tenant = _make_tenant(monthly_token_budget=1000)
+
+    outcome = await proxy.execute(
+        tenant=tenant,
+        payload={
+            "model": "gpt-4o-mini",
+            "stream": True,
+            "messages": [{"role": "user", "content": "Halo"}],
+        },
+    )
+
+    assert isinstance(outcome, ProxyStreamOutcome)
+    _ = [event async for event in outcome.events]
+    await outcome.cleanup()
+
+    assert upstream.received_payloads[0]["stream_options"] == {"include_usage": True}
+    assert len(audit.records) == 1
+    assert audit.records[0].prompt_tokens == 30
+    assert audit.records[0].completion_tokens == 12
+    assert await budget_store.get_usage(tenant.id, now=now) == 42
+
+
+async def test_proxy_streaming_preserves_explicit_tenant_stream_options() -> None:
+    upstream = FakeUpstream(stream_lines=[_sse_data_line("Halo"), "data: [DONE]"])
+    proxy = RequestProxy(
+        privacy_engine=_StubPrivacyEngine(),
+        ephemeral_vault=InMemoryVault(),
+        upstream_client=upstream,
+        audit_logger=InMemoryAuditLogger(),
+        token_budget_store=InMemoryTokenBudgetStore(),
+    )
+
+    outcome = await proxy.execute(
+        tenant=_make_tenant(),
+        payload={
+            "model": "gpt-4o-mini",
+            "stream": True,
+            "stream_options": {"include_usage": False},
+            "messages": [{"role": "user", "content": "Halo"}],
+        },
+    )
+
+    assert isinstance(outcome, ProxyStreamOutcome)
+    _ = [event async for event in outcome.events]
+    assert upstream.received_payloads[0]["stream_options"] == {"include_usage": False}
+
+
+async def test_proxy_rejects_with_429_and_retry_after_when_budget_exhausted() -> None:
+    now = datetime(2026, 12, 31, 23, 59, 0, tzinfo=UTC)
+    budget_store = InMemoryTokenBudgetStore()
+    tenant = _make_tenant(monthly_token_budget=500)
+    budget_store.set_usage(tenant.id, 500, now=now)
+
+    privacy_called = False
+
+    class SpyPrivacyEngine(_StubPrivacyEngine):
+        def mask_messages(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            strict_block_secrets: bool = False,
+        ) -> MaskResult:
+            nonlocal privacy_called
+            privacy_called = True
+            return super().mask_messages(messages, strict_block_secrets=strict_block_secrets)
+
+    upstream = FakeUpstream(
+        response=UpstreamResponse(status_code=200, payload=_sample_completion())
+    )
+    audit = InMemoryAuditLogger()
+    proxy = RequestProxy(
+        privacy_engine=SpyPrivacyEngine(),
+        ephemeral_vault=InMemoryVault(),
+        upstream_client=upstream,
+        audit_logger=audit,
+        token_budget_store=budget_store,
+        clock=lambda: now,
+    )
+
+    outcome = await proxy.execute(
+        tenant=tenant,
+        payload={
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": f"NIK {_SYNTHETIC_NIK}"}],
+        },
+    )
+
+    assert isinstance(outcome, ProxyErrorOutcome)
+    assert outcome.status_code == 429
+    assert outcome.code == "token_budget_exceeded"
+    assert outcome.extra_headers == {"Retry-After": "60"}
+    assert privacy_called is False
+    assert upstream.received_payloads == []
+    assert len(audit.records) == 1
+    assert audit.records[0].outcome == "rate_limited"
+    assert audit.records[0].prompt_tokens is None
+    assert audit.records[0].completion_tokens is None
+
+
+async def test_proxy_unlimited_tenant_is_never_rate_limited_but_records_usage() -> None:
+    now = datetime(2026, 6, 15, 10, 0, tzinfo=UTC)
+    budget_store = InMemoryTokenBudgetStore()
+    tenant = _make_tenant(monthly_token_budget=None)
+    budget_store.set_usage(tenant.id, 999_999, now=now)
+
+    payload_with_usage = {
+        **_sample_completion("Halo."),
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+    audit = InMemoryAuditLogger()
+    proxy = RequestProxy(
+        privacy_engine=_StubPrivacyEngine(),
+        ephemeral_vault=InMemoryVault(),
+        upstream_client=FakeUpstream(
+            response=UpstreamResponse(status_code=200, payload=payload_with_usage)
+        ),
+        audit_logger=audit,
+        token_budget_store=budget_store,
+        clock=lambda: now,
+    )
+
+    outcome = await proxy.execute(
+        tenant=tenant,
+        payload={
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "Halo"}],
+        },
+    )
+
+    assert isinstance(outcome, ProxyJsonOutcome)
+    assert outcome.status_code == 200
+    assert audit.records[0].prompt_tokens == 10
+    assert audit.records[0].completion_tokens == 5
+
+
+@pytest.mark.parametrize("is_streaming", [False, True])
+async def test_proxy_missing_usage_logs_warning_and_skips_incrby(
+    is_streaming: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    increment_calls = 0
+
+    class SpyBudgetStore(InMemoryTokenBudgetStore):
+        async def increment_usage(
+            self,
+            tenant_id: uuid.UUID,
+            tokens: int,
+            *,
+            now: datetime | None = None,
+        ) -> int:
+            nonlocal increment_calls
+            increment_calls += 1
+            return await super().increment_usage(tenant_id, tokens, now=now)
+
+    budget_store = SpyBudgetStore()
+    audit = InMemoryAuditLogger()
+    upstream = (
+        FakeUpstream(stream_lines=[_sse_data_line("Halo tanpa usage"), "data: [DONE]"])
+        if is_streaming
+        else FakeUpstream(
+            response=UpstreamResponse(status_code=200, payload=_sample_completion("Halo"))
+        )
+    )
+    proxy = RequestProxy(
+        privacy_engine=_StubPrivacyEngine(),
+        ephemeral_vault=InMemoryVault(),
+        upstream_client=upstream,
+        audit_logger=audit,
+        token_budget_store=budget_store,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="ironveil"):
+        outcome = await proxy.execute(
+            tenant=_make_tenant(monthly_token_budget=1000),
+            payload={
+                "model": "gpt-4o-mini",
+                "stream": is_streaming,
+                "messages": [{"role": "user", "content": "Halo"}],
+            },
+        )
+        if is_streaming:
+            assert isinstance(outcome, ProxyStreamOutcome)
+            _ = [event async for event in outcome.events]
+            await outcome.cleanup()
+
+    assert increment_calls == 0
+    assert len(audit.records) == 1
+    assert audit.records[0].prompt_tokens is None
+    assert audit.records[0].completion_tokens is None
+    assert "token_usage_missing" in caplog.text
+
+
+async def test_proxy_fails_open_on_budget_store_errors_and_timeouts(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class FailingBudgetStore:
+        async def get_usage(
+            self,
+            tenant_id: uuid.UUID,
+            *,
+            now: datetime | None = None,
+        ) -> int:
+            raise TokenBudgetError("redis unreachable")
+
+        async def increment_usage(
+            self,
+            tenant_id: uuid.UUID,
+            tokens: int,
+            *,
+            now: datetime | None = None,
+        ) -> int:
+            await asyncio.sleep(0.2)
+            return tokens
+
+    payload_with_usage = {
+        **_sample_completion("Halo."),
+        "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
+    }
+    audit = InMemoryAuditLogger()
+    proxy = RequestProxy(
+        privacy_engine=_StubPrivacyEngine(),
+        ephemeral_vault=InMemoryVault(),
+        upstream_client=FakeUpstream(
+            response=UpstreamResponse(status_code=200, payload=payload_with_usage)
+        ),
+        audit_logger=audit,
+        token_budget_store=FailingBudgetStore(),
+        budget_timeout_seconds=0.05,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="ironveil"):
+        outcome = await proxy.execute(
+            tenant=_make_tenant(monthly_token_budget=100),
+            payload={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "Halo"}],
+            },
+        )
+
+    assert isinstance(outcome, ProxyJsonOutcome)
+    assert outcome.status_code == 200
+    assert audit.records[0].prompt_tokens == 11
+    assert audit.records[0].completion_tokens == 7
+    assert "token_budget_check_failed" in caplog.text
+    assert "token_budget_increment_failed" in caplog.text

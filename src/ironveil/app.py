@@ -20,6 +20,7 @@ from ironveil import __version__
 from ironveil.audit import AuditLogger, PostgresAuditLogger
 from ironveil.auth import PostgresTenantRepository, TenantAuthenticator, TenantRepository
 from ironveil.config import Settings, get_settings
+from ironveil.guardrails import OnnxPromptInjectionDetector, PromptInjectionDetector
 from ironveil.inspector import (
     InspectorErrorOutcome,
     InspectorService,
@@ -31,6 +32,7 @@ from ironveil.privacy import (
     PrivacyEngine,
 )
 from ironveil.proxy import ProxyErrorOutcome, ProxyStreamOutcome, RequestProxy
+from ironveil.ratelimit import RedisTokenBudgetStore, TokenBudgetStore
 from ironveil.upstream import OpenAICompatibleUpstream, UpstreamClient
 from ironveil.vault import EphemeralVault, RedisVault
 
@@ -84,6 +86,8 @@ def create_app(
     ephemeral_vault: EphemeralVault | None = None,
     privacy_engine: PrivacyEngine | None = None,
     audit_logger: AuditLogger | None = None,
+    token_budget_store: TokenBudgetStore | None = None,
+    prompt_injection_detector: PromptInjectionDetector | None = None,
 ) -> FastAPI:
     """Create and configure the IronVeil FastAPI application.
 
@@ -131,12 +135,37 @@ def create_app(
             active_privacy_engine = created_privacy_engine
         instance.state.privacy_engine = active_privacy_engine
 
+        active_prompt_injection_detector: PromptInjectionDetector | None
+        if prompt_injection_detector is not None:
+            active_prompt_injection_detector = prompt_injection_detector
+        elif cfg.prompt_injection_enabled:
+            active_prompt_injection_detector = await asyncio.to_thread(
+                OnnxPromptInjectionDetector,
+                model_id=cfg.prompt_injection_model_id,
+                model_path=cfg.prompt_injection_model_path,
+                threshold=cfg.prompt_injection_threshold,
+            )
+        else:
+            active_prompt_injection_detector = None
+        instance.state.prompt_injection_detector = active_prompt_injection_detector
+
         async def check_privacy_engine() -> bool:
             return await asyncio.to_thread(active_privacy_engine.is_ready)
+
+        check_prompt_injection: ReadinessCheck | None = None
+        if active_prompt_injection_detector is not None:
+            detector_for_ready = active_prompt_injection_detector
+
+            async def _check_prompt_injection() -> bool:
+                return await asyncio.to_thread(detector_for_ready.is_ready)
+
+            check_prompt_injection = _check_prompt_injection
 
         if readiness_checks is not None:
             checks = dict(readiness_checks)
             checks.setdefault("privacy_engine", check_privacy_engine)
+            if check_prompt_injection is not None:
+                checks.setdefault("prompt_injection", check_prompt_injection)
             instance.state.readiness_checks = checks
         else:
             redis_client = redis.from_url(cfg.redis_url, decode_responses=True)
@@ -164,11 +193,14 @@ def create_app(
             async def check_redis() -> bool:
                 return bool(await redis_client.ping())
 
-            instance.state.readiness_checks = {
+            default_checks: dict[str, ReadinessCheck] = {
                 "postgres": check_postgres,
                 "redis": check_redis,
                 "privacy_engine": check_privacy_engine,
             }
+            if check_prompt_injection is not None:
+                default_checks["prompt_injection"] = check_prompt_injection
+            instance.state.readiness_checks = default_checks
 
         repo = (
             tenant_repository
@@ -184,6 +216,11 @@ def create_app(
         )
         instance.state.audit_logger = (
             audit_logger if audit_logger is not None else PostgresAuditLogger(pg_pool)
+        )
+        instance.state.token_budget_store = (
+            token_budget_store
+            if token_budget_store is not None
+            else RedisTokenBudgetStore(redis_client)
         )
 
         if upstream_client is not None:
@@ -201,7 +238,11 @@ def create_app(
             ephemeral_vault=instance.state.ephemeral_vault,
             upstream_client=instance.state.upstream_client,
             audit_logger=instance.state.audit_logger,
+            token_budget_store=instance.state.token_budget_store,
+            prompt_injection_detector=active_prompt_injection_detector,
             privacy_timeout_seconds=cfg.privacy_timeout_seconds,
+            budget_timeout_seconds=cfg.budget_timeout_seconds,
+            prompt_injection_timeout_seconds=cfg.prompt_injection_timeout_seconds,
         )
         instance.state.inspector_service = InspectorService(
             privacy_engine=active_privacy_engine,
@@ -342,7 +383,7 @@ def create_app(
                 status_code=outcome.status_code,
                 code=outcome.code,
                 message=outcome.message,
-                headers=privacy_headers,
+                headers={**privacy_headers, **outcome.extra_headers},
             )
 
         if isinstance(outcome, ProxyStreamOutcome):

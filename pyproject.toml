@@ -57,5 +57,5 @@ mypy_path = ["src", "scripts"]
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
-module = ["asyncpg", "asyncpg.*", "gliner", "gliner.*"]
+module = ["asyncpg", "asyncpg.*", "gliner", "gliner.*", "onnxruntime", "onnxruntime.*"]
 ignore_missing_imports = true

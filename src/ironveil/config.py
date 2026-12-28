@@ -31,12 +31,19 @@ class Settings(BaseSettings):
     upstream_timeout_seconds: float = 60.0
 
     privacy_timeout_seconds: float = 5.0
+    budget_timeout_seconds: float = 2.0
 
     ner_onnx_enabled: bool = False
     ner_onnx_model_id: str = "onnx-community/gliner_multi-v2.1"
     ner_onnx_model_path: str | None = None
     ner_onnx_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     inspector_enabled: bool = False
+
+    prompt_injection_enabled: bool = False
+    prompt_injection_model_id: str = "protectai/deberta-v3-base-prompt-injection-v2"
+    prompt_injection_model_path: str | None = None
+    prompt_injection_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    prompt_injection_timeout_seconds: float = Field(default=2.0, gt=0.0)
 
 
 @lru_cache

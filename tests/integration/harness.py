@@ -25,12 +25,14 @@ from ironveil.auth import (
     generate_virtual_key,
 )
 from ironveil.config import Settings
+from ironveil.guardrails import PromptInjectionDetector
 from ironveil.privacy import (
     DefaultPrivacyEngine,
     DeterministicIndonesianDetector,
     NeuralNerDetector,
     PrivacyEngine,
 )
+from ironveil.ratelimit import InMemoryTokenBudgetStore, TokenBudgetStore
 from ironveil.upstream import FakeUpstream, UpstreamClient, UpstreamResponse, UpstreamStream
 from ironveil.vault import EphemeralVault, InMemoryVault
 
@@ -57,6 +59,7 @@ def make_tenant(
     name: str = "CS Bank Demo",
     is_active: bool = True,
     strict_block_secrets: bool = False,
+    monthly_token_budget: int | None = None,
 ) -> tuple[Tenant, VirtualKey]:
     """Create a synthetic Tenant and matching Virtual Key."""
     virtual_key = generate_virtual_key()
@@ -67,6 +70,7 @@ def make_tenant(
         api_key_prefix=virtual_key.key_prefix,
         is_active=is_active,
         strict_block_secrets=strict_block_secrets,
+        monthly_token_budget=monthly_token_budget,
     )
     return tenant, virtual_key
 
@@ -221,6 +225,7 @@ class IntegrationApp:
     upstream: Any
     vault: Any
     audit: Any
+    budget_store: Any
 
     @property
     def auth_headers(self) -> dict[str, str]:
@@ -233,8 +238,10 @@ def build_test_app(
     tenant_name: str = "CS Bank Demo",
     is_active: bool = True,
     strict_block_secrets: bool = False,
+    monthly_token_budget: int | None = None,
     inspector_enabled: bool = False,
     privacy_timeout_seconds: float = 5.0,
+    prompt_injection_timeout_seconds: float = 2.0,
     readiness_timeout_seconds: float = 0.1,
     tenant_repository: TenantRepository | None = None,
     upstream: UpstreamClient | None = None,
@@ -242,18 +249,22 @@ def build_test_app(
     neural_detector: NeuralNerDetector | None = None,
     privacy_engine: PrivacyEngine | None | object = _USE_SHARED_ENGINE,
     audit_logger: AuditLogger | None = None,
+    token_budget_store: TokenBudgetStore | None = None,
+    prompt_injection_detector: PromptInjectionDetector | None = None,
 ) -> IntegrationApp:
     """Create a FastAPI integration test app with synthetic Tenant and overridable adapters."""
     tenant, virtual_key = make_tenant(
         name=tenant_name,
         is_active=is_active,
         strict_block_secrets=strict_block_secrets,
+        monthly_token_budget=monthly_token_budget,
     )
     active_settings = settings or Settings(
         _env_file=None,  # type: ignore[call-arg]
         inspector_enabled=inspector_enabled,
         readiness_timeout_seconds=readiness_timeout_seconds,
         privacy_timeout_seconds=privacy_timeout_seconds,
+        prompt_injection_timeout_seconds=prompt_injection_timeout_seconds,
     )
     active_repo: TenantRepository = (
         tenant_repository if tenant_repository is not None else InMemoryTenantRepository([tenant])
@@ -265,6 +276,9 @@ def build_test_app(
     )
     active_vault: EphemeralVault = vault if vault is not None else InMemoryVault()
     active_audit: AuditLogger = audit_logger if audit_logger is not None else InMemoryAuditLogger()
+    active_budget_store: TokenBudgetStore = (
+        token_budget_store if token_budget_store is not None else InMemoryTokenBudgetStore()
+    )
 
     resolved_privacy_engine: PrivacyEngine | None
     if privacy_engine is _USE_SHARED_ENGINE:
@@ -287,6 +301,8 @@ def build_test_app(
         ephemeral_vault=active_vault,
         privacy_engine=resolved_privacy_engine,
         audit_logger=active_audit,
+        token_budget_store=active_budget_store,
+        prompt_injection_detector=prompt_injection_detector,
     )
     return IntegrationApp(
         app=app,
@@ -295,4 +311,5 @@ def build_test_app(
         upstream=active_upstream,
         vault=active_vault,
         audit=active_audit,
+        budget_store=active_budget_store,
     )

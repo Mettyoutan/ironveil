@@ -33,6 +33,7 @@ from demo_cs_bank import (
 )
 from ironveil.app import create_app
 from ironveil.config import Settings
+from ironveil.ratelimit import BUDGET_TTL_SECONDS, RedisTokenBudgetStore, budget_key
 from ironveil.vault import vault_key
 from tests.integration.harness import SHARED_PRIVACY_ENGINE, EchoUpstream
 
@@ -340,3 +341,22 @@ async def test_live_openai_sdk_cs_bank_demo_end_to_end(
                 assert forbidden not in serialized
     finally:
         await conn.close()
+
+
+async def test_live_redis_token_budget_incrby_and_35_day_ttl() -> None:
+    cfg = _live_settings()
+    redis_client = redis.from_url(cfg.redis_url, decode_responses=True)
+    tenant_id = uuid.uuid4()
+    key = budget_key(tenant_id)
+    try:
+        store = RedisTokenBudgetStore(redis_client)
+        assert await store.get_usage(tenant_id) == 0
+        assert await store.increment_usage(tenant_id, 125) == 125
+        assert await store.increment_usage(tenant_id, 75) == 200
+        assert await store.get_usage(tenant_id) == 200
+
+        ttl = await redis_client.ttl(key)
+        assert BUDGET_TTL_SECONDS - 60 <= ttl <= BUDGET_TTL_SECONDS
+    finally:
+        await redis_client.delete(key)
+        await redis_client.aclose()

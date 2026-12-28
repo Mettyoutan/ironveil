@@ -6,8 +6,9 @@ import asyncio
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from ironveil.audit import (
@@ -19,12 +20,23 @@ from ironveil.audit import (
     resolve_success_outcome,
 )
 from ironveil.auth import Tenant
+from ironveil.guardrails import (
+    PromptInjectionDetector,
+    PromptInjectionUnavailableError,
+    extract_non_system_message_texts,
+)
 from ironveil.privacy import (
     MaskResult,
     PrivacyEngine,
     PrivacyEngineUnavailableError,
     SecretBlockedError,
     rehydrate_chat_completion,
+)
+from ironveil.ratelimit import (
+    TokenBudgetStore,
+    TokenUsage,
+    extract_token_usage,
+    seconds_until_next_utc_month,
 )
 from ironveil.streaming import rehydrate_sse_stream
 from ironveil.upstream import (
@@ -70,6 +82,7 @@ class ProxyErrorOutcome:
     entities_masked: int = 0
     secrets_redacted: int = 0
     overhead_ms: int = 0
+    extra_headers: Mapping[str, str] = field(default_factory=dict)
 
 
 ProxyOutcome = ProxyJsonOutcome | ProxyStreamOutcome | ProxyErrorOutcome
@@ -77,6 +90,20 @@ ProxyOutcome = ProxyJsonOutcome | ProxyStreamOutcome | ProxyErrorOutcome
 
 def _elapsed_ms(started_at: float) -> int:
     return max(0, int((time.perf_counter() - started_at) * 1000))
+
+
+def _inspect_prompt_injection(
+    detector: PromptInjectionDetector,
+    messages: list[Any],
+) -> bool:
+    """Evaluate every non-system message independently; return True if any triggers."""
+    if not detector.is_ready():
+        raise PromptInjectionUnavailableError("Prompt Injection detector is not ready.")
+    for text in extract_non_system_message_texts(messages):
+        result = detector.detect(text)
+        if result.is_injection:
+            return True
+    return False
 
 
 class RequestProxy:
@@ -89,13 +116,23 @@ class RequestProxy:
         ephemeral_vault: EphemeralVault,
         upstream_client: UpstreamClient,
         audit_logger: AuditLogger,
+        token_budget_store: TokenBudgetStore | None = None,
+        prompt_injection_detector: PromptInjectionDetector | None = None,
         privacy_timeout_seconds: float = 5.0,
+        budget_timeout_seconds: float = 2.0,
+        prompt_injection_timeout_seconds: float = 2.0,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._privacy_engine = privacy_engine
         self._vault = ephemeral_vault
         self._upstream = upstream_client
         self._audit_logger = audit_logger
+        self._token_budget_store = token_budget_store
+        self._prompt_injection_detector = prompt_injection_detector
         self._privacy_timeout_seconds = privacy_timeout_seconds
+        self._budget_timeout_seconds = budget_timeout_seconds
+        self._prompt_injection_timeout_seconds = prompt_injection_timeout_seconds
+        self._clock = clock or (lambda: datetime.now(UTC))
 
     async def execute(
         self,
@@ -144,6 +181,7 @@ class RequestProxy:
             *,
             mask: MaskResult | None = None,
             overhead_ms: int | None = None,
+            usage: TokenUsage | None = None,
         ) -> None:
             total_latency_ms = _elapsed_ms(started)
             recorded_overhead_ms = (
@@ -161,8 +199,112 @@ class RequestProxy:
                     secrets_redacted=mask.secrets_redacted if mask is not None else 0,
                     proxy_overhead_ms=recorded_overhead_ms,
                     total_latency_ms=total_latency_ms,
+                    prompt_tokens=usage.prompt_tokens if usage is not None else None,
+                    completion_tokens=usage.completion_tokens if usage is not None else None,
                 ),
             )
+
+        async def _handle_token_usage(
+            usage: TokenUsage | None,
+            *,
+            log_missing: bool,
+        ) -> None:
+            if usage is None:
+                if log_missing:
+                    logger.warning(
+                        "token_usage_missing request_id=%s tenant_id=%s is_streaming=%s",
+                        active_request_id,
+                        tenant.id,
+                        is_streaming,
+                    )
+                return
+            if self._token_budget_store is None or usage.total_tokens <= 0:
+                return
+            try:
+                await asyncio.wait_for(
+                    self._token_budget_store.increment_usage(
+                        tenant.id,
+                        usage.total_tokens,
+                        now=self._clock(),
+                    ),
+                    timeout=self._budget_timeout_seconds,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "token_budget_increment_failed request_id=%s tenant_id=%s error=%s",
+                    active_request_id,
+                    tenant.id,
+                    type(exc).__name__,
+                )
+
+        if tenant.monthly_token_budget is not None and self._token_budget_store is not None:
+            budget_now = self._clock()
+            try:
+                current_usage = await asyncio.wait_for(
+                    self._token_budget_store.get_usage(tenant.id, now=budget_now),
+                    timeout=self._budget_timeout_seconds,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "token_budget_check_failed request_id=%s tenant_id=%s error=%s",
+                    active_request_id,
+                    tenant.id,
+                    type(exc).__name__,
+                )
+            else:
+                if current_usage >= tenant.monthly_token_budget:
+                    retry_after = seconds_until_next_utc_month(budget_now)
+                    overhead_ms = _elapsed_ms(started)
+                    await _record_audit("rate_limited", overhead_ms=overhead_ms)
+                    return ProxyErrorOutcome(
+                        status_code=429,
+                        code="token_budget_exceeded",
+                        message="Monthly token budget exceeded.",
+                        overhead_ms=overhead_ms,
+                        extra_headers={"Retry-After": str(retry_after)},
+                    )
+
+        if self._prompt_injection_detector is not None and isinstance(raw_messages, list):
+            try:
+                injection_detected = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        _inspect_prompt_injection,
+                        self._prompt_injection_detector,
+                        raw_messages,
+                    ),
+                    timeout=self._prompt_injection_timeout_seconds,
+                )
+            except (TimeoutError, PromptInjectionUnavailableError, Exception) as exc:
+                logger.warning(
+                    "prompt_injection_failed request_id=%s tenant_id=%s error=%s",
+                    active_request_id,
+                    tenant.id,
+                    type(exc).__name__,
+                )
+                overhead_ms = _elapsed_ms(started)
+                await _record_audit("fail_closed", overhead_ms=overhead_ms)
+                return ProxyErrorOutcome(
+                    status_code=503,
+                    code="privacy_engine_unavailable",
+                    message=(
+                        "Prompt injection inspection unavailable; request rejected (fail-closed)."
+                    ),
+                    overhead_ms=overhead_ms,
+                )
+            if injection_detected:
+                logger.info(
+                    "prompt_injection_blocked request_id=%s tenant_id=%s",
+                    active_request_id,
+                    tenant.id,
+                )
+                overhead_ms = _elapsed_ms(started)
+                await _record_audit("blocked_injection", overhead_ms=overhead_ms)
+                return ProxyErrorOutcome(
+                    status_code=400,
+                    code="prompt_injection_blocked",
+                    message="Request rejected due to detected prompt injection.",
+                    overhead_ms=overhead_ms,
+                )
 
         if isinstance(raw_messages, list):
             try:
@@ -292,10 +434,16 @@ class RequestProxy:
             ingress_overhead_ms = int(ingress_overhead_seconds * 1000)
 
             if is_streaming:
+                if sanitized_payload.get("stream_options") is None:
+                    stream_payload: dict[str, Any] = {
+                        **sanitized_payload,
+                        "stream_options": {"include_usage": True},
+                    }
+                else:
+                    stream_payload = sanitized_payload
+
                 try:
-                    upstream_result = await self._upstream.stream_chat_completions(
-                        sanitized_payload
-                    )
+                    upstream_result = await self._upstream.stream_chat_completions(stream_payload)
                 except UpstreamError as exc:
                     return await _handle_upstream_error(exc, overhead_ms=ingress_overhead_ms)
 
@@ -343,6 +491,11 @@ class RequestProxy:
                 stream_overhead_ms = int((ingress_overhead_seconds + vault_get_seconds) * 1000)
                 stream_cleaned = False
                 stream_outcome: AuditOutcome = default_success_outcome
+                captured_usage: TokenUsage | None = None
+
+                def _on_stream_usage(usage: TokenUsage) -> None:
+                    nonlocal captured_usage
+                    captured_usage = usage
 
                 async def _cleanup_stream_resources() -> None:
                     nonlocal stream_cleaned
@@ -355,21 +508,28 @@ class RequestProxy:
                         try:
                             await _cleanup_vault()
                         finally:
-                            await _record_audit(
-                                stream_outcome,
-                                mask=mask_result,
-                                overhead_ms=stream_overhead_ms,
-                            )
+                            try:
+                                await _handle_token_usage(captured_usage, log_missing=True)
+                            finally:
+                                await _record_audit(
+                                    stream_outcome,
+                                    mask=mask_result,
+                                    overhead_ms=stream_overhead_ms,
+                                    usage=captured_usage,
+                                )
 
                 async def _event_stream() -> AsyncIterator[str]:
-                    nonlocal stream_outcome
+                    nonlocal stream_outcome, captured_usage
                     try:
                         async for event in rehydrate_sse_stream(
-                            upstream_result.lines, stored_mapping
+                            upstream_result.lines,
+                            stored_mapping,
+                            on_usage=_on_stream_usage,
                         ):
                             yield event
                     except Exception:
                         stream_outcome = "upstream_error"
+                        captured_usage = None
                         raise
                     finally:
                         await _cleanup_stream_resources()
@@ -409,15 +569,19 @@ class RequestProxy:
                 response_payload = upstream_response.payload
 
             total_overhead_ms = int((ingress_overhead_seconds + vault_get_seconds) * 1000)
+            is_upstream_error = upstream_response.status_code >= 400
             non_stream_outcome: AuditOutcome = (
-                "upstream_error"
-                if upstream_response.status_code >= 400
-                else default_success_outcome
+                "upstream_error" if is_upstream_error else default_success_outcome
             )
+            response_usage = (
+                None if is_upstream_error else extract_token_usage(upstream_response.payload)
+            )
+            await _handle_token_usage(response_usage, log_missing=not is_upstream_error)
             await _record_audit(
                 non_stream_outcome,
                 mask=mask_result,
                 overhead_ms=total_overhead_ms,
+                usage=response_usage,
             )
             return ProxyJsonOutcome(
                 status_code=upstream_response.status_code,
