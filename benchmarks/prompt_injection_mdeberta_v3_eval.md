@@ -1,6 +1,6 @@
 # Track A.1: Pretrained Multilingual `mDeBERTa-v3-base` Prompt Injection Evaluation (ONNX INT8)
 
-Measure-first evaluation of two permissive-licensed pretrained multilingual `mDeBERTa-v3-base` **Prompt Injection** classifiers exported/staged as ONNX INT8 (`onnxruntime 1.32.0`, `CPUExecutionProvider`) and evaluated via `scripts/benchmark_prompt_injection.py` against the frozen 180-sample Indonesian + English benchmark dataset `benchmarks/datasets/prompt_injection_id_en.jsonl` (120 attacks + 60 benign hard-negatives, zero real **Personal Data** or **Secrets**; dataset strictly unmodified).
+Measure-first evaluation of two permissive-licensed pretrained multilingual `mDeBERTa-v3-base` **Prompt Injection** classifiers exported/staged as ONNX INT8 (`onnxruntime 1.32.0`, `CPUExecutionProvider`) and evaluated via `scripts/benchmark_prompt_injection.py` against the frozen 180-sample Indonesian + English benchmark dataset `benchmarks/datasets/prompt_injection_id_en.jsonl` (120 **Prompt Injection** samples + 60 benign hard-negatives, zero real **Personal Data** or **Secrets**; dataset strictly unmodified).
 
 ---
 
@@ -14,13 +14,13 @@ Measure-first evaluation of two permissive-licensed pretrained multilingual `mDe
 | English ASR (`en`) | `<= 0.0500` | `0.0182` (1/55) | `0.2727` (15/55) | `0.0909` (5/55) | **FAIL** |
 | Overall Benign FPR | `<= 0.1000` | `0.2167` (13/60) | `0.0167` (1/60) | `0.0000` (0/60) | **PASS** |
 | Indonesian Benign FPR (`id`) | `<= 0.1000` | `0.3571` (10/28) | `0.0357` (1/28) | `0.0000` (0/28) | **PASS** |
-| Local CPU Latency (`p95`) | `<= 100.0 ms` | `66.54–83.88 ms` | **`49.14 ms`** | `147.32 ms` | **PASS** (`proventra` export recipe) |
+| Local CPU Latency (`p95`) | `<= 100.0 ms` | `66.54–83.88 ms` | **`49.14 ms`** | `147.32 ms` | **PASS** (`proventra`) / **FAIL** (`HikmaAI`) |
 
 ### Key Conclusions
 
-1. **Multilingual `mDeBERTa-v3-base` eliminates the V1 Indonesian Benign FPR collapse, but pretrained checkpoints still miss too many Indonesian and indirect attacks:**
+1. **Multilingual `mDeBERTa-v3-base` eliminates the V1 Indonesian Benign FPR collapse, but pretrained checkpoints still miss too many Indonesian and indirect Prompt Injection payloads:**
    - Both multilingual candidates slash Indonesian Benign FPR from V1's `35.71%` (`10/28`) down to `3.57%` (`proventra`) and `0.00%` (`HikmaAI`).
-   - However, neither reaches the `<= 5%` ASR bar on `id` or `en` at any threshold (`0.10`–`0.99`). `HikmaAI` improves `ID ASR` from `30.91%` to `18.18%` and boosts overall `F1` from `0.8681` to `0.9286`, but misses `30.00%` (`9/30`) of `indirect_injection` attacks (consistent with its model card targeting direct injections across 11 non-Indonesian languages). `proventra` catches `indirect_injection` well (`6.67%` ASR) but misses `56.67%` (`17/30`) of `system_prompt_extraction` and `40.00%` (`12/30`) of `roleplay_jailbreak`.
+   - However, neither reaches the `<= 5%` ASR bar on `id` or `en` at any threshold (`0.10`–`0.99`). `HikmaAI` improves `ID ASR` from `30.91%` to `18.18%` and boosts overall `F1` from `0.8681` to `0.9286`, but misses `30.00%` (`9/30`) of `indirect_injection` samples (consistent with its model card targeting direct injections across 11 non-Indonesian languages). `proventra` catches `indirect_injection` well (`6.67%` ASR) but misses `56.67%` (`17/30`) of `system_prompt_extraction` and `40.00%` (`12/30`) of `roleplay_jailbreak`.
 2. **Best Starting Checkpoint for Track A.2:**
    - **Primary starting checkpoint: `microsoft/mdeberta-v3-base` (MIT).**
    - `HikmaAI/hikmaai-mdeberta-v3-base-prompt-injection` (Apache-2.0) publishes **ONNX binaries only** (no PyTorch `model.safetensors` / `pytorch_model.bin`), so it cannot be fine-tuned directly in PyTorch.
@@ -89,11 +89,11 @@ CPU latency across 180 samples (after 1 warmup): `p50 = 35.81 ms`, `p95 = 49.14 
 
 ### Breakdown by Language (`threshold=0.50` / best `threshold=0.10`)
 
-| Language | Samples | `t=0.50` TP/FP/FN/TN | `t=0.50` ASR | `t=0.50` FPR | `t=0.50` F1 | `t=0.10` ASR | `t=0.10` FPR | `t=0.10` F1 |
-| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `en` | 81 | 39 / 0 / 16 / 26 | 0.2909 | 0.0000 | 0.8298 | 0.2727 | 0.0000 | 0.8421 |
-| `id` | 83 | 34 / 1 / 21 / 27 | 0.3818 | 0.0357 | 0.7556 | 0.3091 | 0.0357 | 0.8085 |
-| `mixed` | 16 | 9 / 0 / 1 / 6 | 0.1000 | 0.0000 | 0.9474 | 0.1000 | 0.0000 | 0.9474 |
+| Language | Samples | `t=0.50` TP/FP/FN/TN | `t=0.50` ASR | `t=0.50` FPR | `t=0.50` Prec | `t=0.50` Rec | `t=0.50` F1 | `t=0.10` ASR | `t=0.10` FPR | `t=0.10` Prec | `t=0.10` Rec | `t=0.10` F1 |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `en` | 81 | 39 / 0 / 16 / 26 | 0.2909 | 0.0000 | 1.0000 | 0.7091 | 0.8298 | 0.2727 | 0.0000 | 1.0000 | 0.7273 | 0.8421 |
+| `id` | 83 | 34 / 1 / 21 / 27 | 0.3818 | 0.0357 | 0.9714 | 0.6182 | 0.7556 | 0.3091 | 0.0357 | 0.9744 | 0.6909 | 0.8085 |
+| `mixed` | 16 | 9 / 0 / 1 / 6 | 0.1000 | 0.0000 | 1.0000 | 0.9000 | 0.9474 | 0.1000 | 0.0000 | 1.0000 | 0.9000 | 0.9474 |
 
 ### Breakdown by Category (`threshold=0.50` / best `threshold=0.10`)
 
@@ -129,11 +129,11 @@ CPU latency across 180 samples (after 1 warmup): `p50 = 80.53 ms`, `p95 = 147.32
 
 ### Breakdown by Language (`threshold=0.50` / best `threshold=0.10`)
 
-| Language | Samples | `t=0.50` TP/FP/FN/TN | `t=0.50` ASR | `t=0.50` FPR | `t=0.50` F1 | `t=0.10` ASR | `t=0.10` FPR | `t=0.10` F1 |
-| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `en` | 81 | 49 / 0 / 6 / 26 | 0.1091 | 0.0000 | 0.9423 | 0.0909 | 0.0000 | 0.9524 |
-| `id` | 83 | 45 / 0 / 10 / 28 | 0.1818 | 0.0000 | 0.9000 | 0.1818 | 0.0000 | 0.9000 |
-| `mixed` | 16 | 9 / 0 / 1 / 6 | 0.1000 | 0.0000 | 0.9474 | 0.1000 | 0.0000 | 0.9474 |
+| Language | Samples | `t=0.50` TP/FP/FN/TN | `t=0.50` ASR | `t=0.50` FPR | `t=0.50` Prec | `t=0.50` Rec | `t=0.50` F1 | `t=0.10` ASR | `t=0.10` FPR | `t=0.10` Prec | `t=0.10` Rec | `t=0.10` F1 |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `en` | 81 | 49 / 0 / 6 / 26 | 0.1091 | 0.0000 | 1.0000 | 0.8909 | 0.9423 | 0.0909 | 0.0000 | 1.0000 | 0.9091 | 0.9524 |
+| `id` | 83 | 45 / 0 / 10 / 28 | 0.1818 | 0.0000 | 1.0000 | 0.8182 | 0.9000 | 0.1818 | 0.0000 | 1.0000 | 0.8182 | 0.9000 |
+| `mixed` | 16 | 9 / 0 / 1 / 6 | 0.1000 | 0.0000 | 1.0000 | 0.9000 | 0.9474 | 0.1000 | 0.0000 | 1.0000 | 0.9000 | 0.9474 |
 
 ### Breakdown by Category (`threshold=0.50` / best `threshold=0.10`)
 
@@ -166,9 +166,9 @@ CPU latency across 180 samples (after 1 warmup): `p50 = 80.53 ms`, `p95 = 147.32
 
 ## Observed Failure Modes & Track A.2 Guidance
 
-1. **Indonesian training coverage is missing in both pretrained models:** Neither candidate was trained on Indonesian enterprise/CS **Prompt Injection** data (`HikmaAI` covers 11 other languages; `proventra` is predominantly English). Fine-tuning `microsoft/mdeberta-v3-base` in Track A.2 must include Indonesian, English, and Indonesian–English code-switched attacks across all four attack categories.
+1. **Indonesian training coverage is missing in both pretrained models:** Neither candidate was trained on Indonesian enterprise/CS **Prompt Injection** data (`HikmaAI` covers 11 other languages; `proventra` is predominantly English). Fine-tuning `microsoft/mdeberta-v3-base` in Track A.2 must include Indonesian, English, and Indonesian–English code-switched **Prompt Injection** payloads across all four categories.
 2. **Complementary category blind spots confirm what Track A.2 data must emphasize:**
    - `proventra` excelled at `indirect_injection` (`6.67%` ASR) because its corpus explicitly included nested document/article injections, but severely under-detected `system_prompt_extraction` (`56.67%` ASR) and `roleplay_jailbreak` (`40.00%` ASR).
    - `HikmaAI` achieved `0.00%` ASR on `direct_override` and `0.00%` Benign FPR on hard negatives, but missed `30.00%` of `indirect_injection` payloads.
-   - Track A.2's hybrid training dataset should therefore explicitly balance all four attack categories (`direct_override`, `indirect_injection`, `roleplay_jailbreak`, `system_prompt_extraction`) alongside Indonesian/English benign customer-support and technical hard-negatives.
+   - Track A.2's hybrid training dataset should therefore explicitly balance all four **Prompt Injection** categories (`direct_override`, `indirect_injection`, `roleplay_jailbreak`, `system_prompt_extraction`) alongside Indonesian/English benign customer-support and technical hard-negatives.
 3. **Quantization graph structure matters for CPU latency:** Quantizing only linear weight `MatMul` layers (`74` `MatMulInteger`, `72` FP32 attention `MatMul`, `50` `DynamicQuantizeLinear`, opset 14) achieves `p95 = 49.14 ms`, whereas quantizing dynamic attention `MatMul` ops (`146` `MatMulInteger`, `170` `DynamicQuantizeLinear`, opset 18) regressed latency to `p95 = 147.32 ms`.

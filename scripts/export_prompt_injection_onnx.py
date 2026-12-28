@@ -58,7 +58,7 @@ def ensure_binary_id2label(config_path: Path) -> bool:
         return False
 
     raw["id2label"] = dict(DEFAULT_BINARY_ID2LABEL)
-    raw["label2id"] = {"BENIGN": 0, "INJECTION": 1}
+    raw["label2id"] = {label: int(idx) for idx, label in DEFAULT_BINARY_ID2LABEL.items()}
     config_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
     return True
 
@@ -153,10 +153,14 @@ def stage_prebuilt_onnx_model(
         remote_file = f"{subdir}/{filename}" if subdir else filename
         try:
             downloaded = Path(hf_hub.hf_hub_download(repo_id=model_id, filename=remote_file))
-        except Exception:
-            if filename == "config.json":
-                raise
-            continue
+        except Exception as exc:
+            is_missing_optional = filename != "config.json" and type(exc).__name__ in {
+                "EntryNotFoundError",
+                "RemoteEntryNotFoundError",
+            }
+            if is_missing_optional:
+                continue
+            raise
         shutil.copy2(downloaded, output_dir / filename)
 
     if ensure_id2label:
