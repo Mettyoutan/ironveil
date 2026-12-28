@@ -40,12 +40,14 @@ def _build_layer2_engine(
     model_id: str,
     model_path: Path | None,
     threshold: float,
+    onnx_model_file: str | None = None,
     postprocess: bool = True,
 ) -> DefaultPrivacyEngine:
     detector = GlinerOnnxDetector(
         model_id=model_id,
         model_path=model_path,
         threshold=threshold,
+        onnx_model_file=onnx_model_file,
         postprocess=postprocess,
     )
     if not detector.is_ready():
@@ -86,6 +88,15 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path(settings.ner_onnx_model_path) if settings.ner_onnx_model_path else None,
         help="Optional local directory containing GLiNER ONNX model files.",
+    )
+    parser.add_argument(
+        "--onnx-model-file",
+        type=str,
+        default=None,
+        help=(
+            "Optional relative ONNX model filename inside the repo or local model directory "
+            "(e.g. 'onnx/model.onnx' or 'onnx/model_int8.onnx')."
+        ),
     )
     parser.add_argument(
         "--threshold",
@@ -182,6 +193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     model_id=args.model_id,
                     model_path=args.model_path,
                     threshold=threshold,
+                    onnx_model_file=args.onnx_model_file,
                     postprocess=args.postprocess,
                 ),
                 samples,
@@ -199,6 +211,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "thresholds": thresholds,
             "sweep": [sweep_result_to_dict(item) for item in sweep_results],
         }
+        if args.onnx_model_file is not None:
+            payload["onnx_model_file"] = args.onnx_model_file
         _write_outputs(
             markdown,
             payload,
@@ -221,6 +235,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 model_id=args.model_id,
                 model_path=args.model_path,
                 threshold=args.threshold,
+                onnx_model_file=args.onnx_model_file,
                 postprocess=args.postprocess,
             )
         except _DetectorNotReadyError:
@@ -235,6 +250,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     if mode in ("layer1+layer2", "both"):
         single_payload["postprocess"] = args.postprocess
+        if args.onnx_model_file is not None:
+            single_payload["onnx_model_file"] = args.onnx_model_file
     _write_outputs(
         markdown,
         single_payload,

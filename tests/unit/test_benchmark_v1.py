@@ -488,6 +488,62 @@ def test_benchmark_cli_postprocess_flag_forwards_to_detector(
     assert sweep_payload["postprocess"] is expected_postprocess
 
 
+def test_benchmark_cli_onnx_model_file_flag_forwards_to_detector(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_files: list[object] = []
+
+    def _fake_detector(**kwargs: object) -> FakeNeuralNerDetector:
+        seen_files.append(kwargs.get("onnx_model_file"))
+        return FakeNeuralNerDetector(entities={"Budi Santoso": "PERSON"}, ready=True)
+
+    monkeypatch.setattr(benchmark_v1, "GlinerOnnxDetector", _fake_detector)
+
+    json_out = tmp_path / "int8_single.json"
+    exit_code = benchmark_v1.main(
+        [
+            "--mode",
+            "layer1+layer2",
+            "--dataset",
+            str(DEFAULT_DATASET_PATH),
+            "--onnx-model-file",
+            "onnx/model_int8.onnx",
+            "--json-out",
+            str(json_out),
+            "--warmup",
+            "0",
+        ]
+    )
+
+    assert exit_code == 0
+    assert seen_files == ["onnx/model_int8.onnx"]
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    assert payload["onnx_model_file"] == "onnx/model_int8.onnx"
+
+    seen_files.clear()
+    sweep_json_out = tmp_path / "int8_sweep.json"
+    sweep_exit = benchmark_v1.main(
+        [
+            "--dataset",
+            str(DEFAULT_DATASET_PATH),
+            "--thresholds",
+            "0.4,0.5",
+            "--onnx-model-file",
+            "onnx/model_int8.onnx",
+            "--json-out",
+            str(sweep_json_out),
+            "--warmup",
+            "0",
+        ]
+    )
+
+    assert sweep_exit == 0
+    assert seen_files == ["onnx/model_int8.onnx", "onnx/model_int8.onnx"]
+    sweep_payload = json.loads(sweep_json_out.read_text(encoding="utf-8"))
+    assert sweep_payload["onnx_model_file"] == "onnx/model_int8.onnx"
+
+
 @pytest.mark.parametrize(
     "bad_argv",
     [
