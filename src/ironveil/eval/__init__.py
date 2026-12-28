@@ -49,7 +49,12 @@ from ironveil.eval.prompt_injection import (
     run_prompt_injection_threshold_sweep,
     score_prompt_injection_samples,
 )
-from ironveil.eval.runner import run_benchmark, run_threshold_sweep, validate_thresholds
+from ironveil.eval.runner import (
+    parse_thresholds,
+    run_benchmark,
+    run_threshold_sweep,
+    validate_thresholds,
+)
 
 __all__ = [
     "AggregateMetrics",
@@ -87,6 +92,7 @@ __all__ = [
     "format_threshold_sweep_markdown",
     "load_dataset",
     "load_prompt_injection_dataset",
+    "parse_thresholds",
     "percentile",
     "prompt_injection_report_to_dict",
     "prompt_injection_sweep_result_to_dict",

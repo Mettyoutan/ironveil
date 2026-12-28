@@ -72,6 +72,26 @@ def validate_thresholds(thresholds: Sequence[float]) -> list[float]:
     return validated
 
 
+def parse_thresholds(raw: str) -> list[float]:
+    """Parse and validate a comma-separated string of thresholds in [0.0, 1.0]."""
+    if not raw.strip():
+        raise ValueError("--thresholds must contain at least one value in [0.0, 1.0].")
+    parsed: list[float] = []
+    for segment in raw.split(","):
+        part = segment.strip()
+        if not part:
+            raise ValueError(
+                f"Invalid --thresholds value {raw!r}: empty entry between commas is not allowed."
+            )
+        try:
+            parsed.append(float(part))
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid threshold {part!r}: expected a float in [0.0, 1.0]."
+            ) from exc
+    return validate_thresholds(parsed)
+
+
 def run_threshold_sweep(
     thresholds: Sequence[float],
     engine_factory: Callable[[float], PrivacyEngine],

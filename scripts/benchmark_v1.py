@@ -16,11 +16,11 @@ from ironveil.eval import (
     format_markdown_report,
     format_threshold_sweep_markdown,
     load_dataset,
+    parse_thresholds,
     report_to_dict,
     run_benchmark,
     run_threshold_sweep,
     sweep_result_to_dict,
-    validate_thresholds,
 )
 from ironveil.privacy import DefaultPrivacyEngine, GlinerOnnxDetector
 
@@ -33,25 +33,6 @@ _DETECTOR_UNREADY_MESSAGE = (
 
 class _DetectorNotReadyError(RuntimeError):
     """Raised when GlinerOnnxDetector fails to initialize."""
-
-
-def _parse_thresholds(raw: str) -> list[float]:
-    if not raw.strip():
-        raise ValueError("--thresholds must contain at least one value in [0.0, 1.0].")
-    parsed: list[float] = []
-    for segment in raw.split(","):
-        part = segment.strip()
-        if not part:
-            raise ValueError(
-                f"Invalid --thresholds value {raw!r}: empty entry between commas is not allowed."
-            )
-        try:
-            parsed.append(float(part))
-        except ValueError as exc:
-            raise ValueError(
-                f"Invalid threshold {part!r}: expected a float in [0.0, 1.0]."
-            ) from exc
-    return validate_thresholds(parsed)
 
 
 def _build_layer2_engine(
@@ -188,7 +169,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.mode not in (None, "layer1+layer2"):
             parser.error("--thresholds is only supported with --mode layer1+layer2.")
         try:
-            thresholds = _parse_thresholds(args.thresholds)
+            thresholds = parse_thresholds(args.thresholds)
         except ValueError as exc:
             parser.error(str(exc))
 

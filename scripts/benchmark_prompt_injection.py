@@ -15,6 +15,7 @@ from ironveil.eval import (
     format_prompt_injection_markdown_report,
     format_prompt_injection_threshold_sweep_markdown,
     load_prompt_injection_dataset,
+    parse_thresholds,
     prompt_injection_report_to_dict,
     prompt_injection_sweep_result_to_dict,
     run_prompt_injection_benchmark,
@@ -28,25 +29,6 @@ _DETECTOR_UNREADY_MESSAGE = (
     "Install optional NER/ONNX dependencies (`uv sync --extra ner`) and verify "
     "model access (--model-id / --model-path)."
 )
-
-
-def _parse_thresholds(raw: str) -> list[float]:
-    if not raw.strip():
-        raise ValueError("--thresholds must contain at least one value in [0.0, 1.0].")
-    parsed: list[float] = []
-    for segment in raw.split(","):
-        part = segment.strip()
-        if not part:
-            raise ValueError(
-                f"Invalid --thresholds value {raw!r}: empty entry between commas is not allowed."
-            )
-        try:
-            parsed.append(float(part))
-        except ValueError as exc:
-            raise ValueError(
-                f"Invalid threshold {part!r}: expected a float in [0.0, 1.0]."
-            ) from exc
-    return validate_thresholds(parsed)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -142,7 +124,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     thresholds: list[float] | None = None
     if args.thresholds is not None:
         try:
-            thresholds = _parse_thresholds(args.thresholds)
+            thresholds = parse_thresholds(args.thresholds)
         except ValueError as exc:
             parser.error(str(exc))
     else:
@@ -155,7 +137,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     detector = OnnxPromptInjectionDetector(
         model_id=args.model_id,
         model_path=args.model_path,
-        threshold=args.threshold,
+        threshold=thresholds[0] if thresholds is not None else args.threshold,
     )
     if not detector.is_ready():
         print(_DETECTOR_UNREADY_MESSAGE, file=sys.stderr)
