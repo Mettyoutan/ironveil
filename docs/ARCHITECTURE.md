@@ -12,15 +12,19 @@
 flowchart LR
     Client["Client App (OpenAI SDK)"] -->|POST /v1/chat/completions| Auth["Tenant Auth (Virtual Key)"]
     Auth -->|401 Invalid| Client
-    Auth --> Privacy["Privacy Engine (Layer 1 + Layer 2)"]
+    Auth --> Budget["Token Budget Gate (Redis, Fail-Open)"]
+    Budget -->|429 Budget Exceeded| Client
+    Budget --> Injection["Prompt Injection Guardrail (ONNX, non-system)"]
+    Injection -->|400 Injection / 503 Fail-Closed| Client
+    Injection --> Privacy["Privacy Engine (Layer 1 + Layer 2)"]
     Privacy -->|Timeout / Error: 503 Fail-Closed| Client
-    Privacy -->|Strict Secret / Injection: 400| Client
+    Privacy -->|Strict Secret: 400| Client
     Privacy -->|Store Mapping TTL| Vault["Ephemeral Vault (Redis)"]
     Privacy -->|Masked Payload| Upstream["Upstream Adapter (OpenAI-Compatible)"]
-    Upstream -->|Non-stream / SSE Stream| Rehydrator["Stream Rehydrator (Sliding Window)"]
-    Vault -->|Fetch & Delete Mapping| Rehydrator
-    Rehydrator -->|Rehydrated Response| Client
-    Rehydrator -.->|Non-PII Event| Audit["Audit Logger (PostgreSQL)"]
+    Upstream -->|Non-stream / SSE Stream| OutputScan["Output Secret Redaction + Stream Rehydrator"]
+    Vault -->|Fetch & Delete Mapping| OutputScan
+    OutputScan -->|Rehydrated Response| Client
+    OutputScan -.->|INCRBY Tokens & Non-PII Event| Audit["Token Budget + Audit Logger (Redis / PostgreSQL)"]
 ```
 
 ### Core Invariants
@@ -39,7 +43,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | `POST` | `/v1/chat/completions` | OpenAI-compatible chat completions (`stream: false` and `stream: true` SSE) | M1 |
 | `GET` | `/health` | Liveness check (process up) | M1 |
-| `GET` | `/ready` | Readiness check (Redis, Postgres, and Privacy Engine ready) | M1 |
+| `GET` | `/ready` | Readiness check (Redis, Postgres, Privacy Engine, and Prompt Injection Guardrail when enabled) | M1/M3 |
 | `GET` | `/inspector` | Thin HTML Live Redaction Inspector UI (dev/demo only, gated by `INSPECTOR_ENABLED`, no Virtual Key required, zero upstream/vault/audit side effects) | M2 |
 | `POST` | `/inspector/inspect` | Live Privacy Engine inspection endpoint returning sanitized text, detected spans, entity counts, secrets redacted, and inspection latency (dev/demo only, gated by `INSPECTOR_ENABLED`, no Virtual Key required, zero upstream/vault/audit side effects) | M2 |
 
@@ -153,7 +157,7 @@ CREATE TRIGGER trg_audit_logs_immutable
 | Key Pattern | Type | TTL | Purpose | Milestone |
 | :--- | :--- | :--- | :--- | :--- |
 | `iv:vault:{request_id}` | Hash (`placeholder -> raw_value`) | `120s` (configurable `VAULT_TTL_SECONDS`) | Ephemeral mapping for a single request. Explicitly deleted in `finally` when response/stream finishes; TTL is a safety net against crashes. | M1 |
-| `iv:budget:{tenant_id}:{YYYY-MM}` | String (Integer) | 35 days | Monthly token usage counter (`INCRBY`) for per-tenant rate limiting. | M3 |
+| `iv:budget:{tenant_id}:{YYYY-MM}` | String (Integer) | 35 days | Monthly UTC token usage counter (pre-flight check + post-response `INCRBY`, Fail-Open on Redis errors; ADR-0008). | M3 |
 
 ### Placeholder Format
 - Personal Data: `<IV_{ENTITY_TYPE}_{INDEX}>` (e.g., `<IV_NIK_1>`, `<IV_PERSON_1>`, `<IV_PHONE_1>`).
@@ -190,8 +194,8 @@ ironveil/
 │   ├── streaming/             # Module: StreamRehydrator (pure zero-I/O sliding window)
 │   ├── upstream/              # Module: UpstreamClient (OpenAICompatibleUpstream + Fake)
 │   ├── audit/                 # Module: AuditLogger (PostgresAuditLogger + InMemory)
-│   ├── guardrails/            # M3: Prompt Injection ONNX + Canary/Output scanner
-│   └── ratelimit/             # M3: Redis token-budget rate limiter
+│   ├── guardrails/            # M3: Prompt Injection ONNX (non-system) + Output Secret Redaction
+│   └── ratelimit/             # M3: Redis Token Budget gate (Fail-Open, UTC monthly)
 ├── scripts/
 │   └── demo_cs_bank.py        # OpenAI SDK drop-in demo (Indonesian CS Bank scenario)
 └── tests/
@@ -220,5 +224,5 @@ ironveil/
 | :--- | :--- | :--- |
 | **M1 (W1–2)** | Repo scaffold, Docker Compose (Redis + Postgres), Virtual Key auth, OpenAI proxy (stream & non-stream), Layer 1 (NIK/NPWP/HP/Luhn + Presidio context + Secret Scanner), Redis Ephemeral Vault, SSE `StreamRehydrator`, Postgres non-PII `audit_logs`, Fail-Closed `503`. | `pytest` proves: (a) NIK/NPWP/Luhn & hard-negative order IDs pass, (b) split SSE chunks (`"<IV_N"` + `"IK_1>"`) rehydrate cleanly, (c) detector timeout returns `503`, (d) Redis key deleted post-stream, (e) 0 raw PII in Postgres, (f) `demo_cs_bank.py` runs end-to-end via OpenAI SDK. |
 | **M2 (W3)** | Layer 2 `GLiNER` ONNX parallel adapter + thin `/inspector` UI + V1 baseline metrics (Recall, Precision, FPR, p50/p95 latency). | `pytest` + benchmark script reports V1 Recall/FPR on synthetic Indonesian dataset & proxy overhead latency. |
-| **M3 (W4)** | Prompt Injection ONNX (`DeBERTa`, `400`), Output/Canary check, per-tenant token-budget rate limiter (`429`). | ASR eval on 100+ injection payloads; `429` budget enforcement test. |
+| **M3 (W4)** | Per-Tenant UTC monthly **Token Budget** (`429` + `Retry-After`, Fail-Open on Redis errors, `stream_options.include_usage`), **Prompt Injection** ONNX (`400`, opt-in env flag, Fail-Closed `503` when enabled, per-message non-`system` before `PrivacyEngine`), **Output Secret Redaction** (in-place via `SecretDetector` before **Rehydration**, sliding-window on SSE). | `pytest` proves `429` budget enforcement & Fail-Open behavior, Output Secret Redaction on non-stream + split SSE chunks, and ASR + FPR eval on 100+ ID+EN injection payloads & benign hard-negatives. |
 | **M4 (W5–6)** | Fine-tune IndoBERT/GLiNER on IndoNLU + synthetic Indonesian business dataset (Colab T4) → ONNX INT8 → `BENCHMARKS.md` (V1 vs V2). | Side-by-side V1 vs V2 F1/Recall/Latency table reproduced by eval script. |

@@ -57,8 +57,16 @@ Short-lived storage scoped to a single **Request** that holds the **Placeholder*
 _Avoid_: Cache, store, session
 
 **Fail-Closed**:
-The policy of rejecting a **Request** whenever privacy inspection or **Ephemeral Vault** storage cannot complete, rather than letting uninspected text reach an **Upstream Provider**.
+The policy of rejecting a **Request** whenever privacy inspection, **Prompt Injection** inspection, or **Ephemeral Vault** storage cannot complete, rather than letting uninspected text reach an **Upstream Provider**.
 _Avoid_: Fallback, safe mode, error handling
+
+**Prompt Injection**:
+An adversarial instruction embedded in untrusted **Request** messages attempting to override application behavior or extract sensitive context.
+_Avoid_: Jailbreak, attack, malicious prompt
+
+**Guardrail**:
+A security check on a **Request** or **Upstream Provider** response—such as **Prompt Injection** detection or output **Secret** **Redaction**—distinct from **Personal Data** **Masking**.
+_Avoid_: Filter, safety check, moderator
 
 ### Governance
 
