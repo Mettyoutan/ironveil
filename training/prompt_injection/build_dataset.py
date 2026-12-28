@@ -9,7 +9,6 @@ against all frozen benchmark datasets before writing output files.
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import random
 import sys
@@ -18,6 +17,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from training.prompt_injection._io import extract_text_field, iter_jsonl_objects, require_module
 from training.prompt_injection.leakage import (
     DEFAULT_BENCHMARK_DIR,
     CandidateRecord,
@@ -25,7 +25,12 @@ from training.prompt_injection.leakage import (
     load_frozen_benchmark_references,
     normalize_text,
 )
-from training.prompt_injection.synthetic_corpus import DatasetRow, generate_synthetic_corpus
+from training.prompt_injection.synthetic_corpus import (
+    BinaryLabel,
+    DatasetRow,
+    LanguageCode,
+    generate_synthetic_corpus,
+)
 
 DEFAULT_OUTPUT_DIR = Path("training/data/prompt_injection_v2")
 DEFAULT_PUBLIC_DATASETS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -42,11 +47,13 @@ class LeakageGateError(RuntimeError):
     """Raised when one or more candidate rows overlap with a frozen benchmark dataset."""
 
 
-def _parse_label(raw_label: object) -> int | None:
+def _parse_label(raw_label: object) -> BinaryLabel | None:
     if isinstance(raw_label, bool):
-        return int(raw_label)
-    if isinstance(raw_label, int) and raw_label in (0, 1):
-        return raw_label
+        return 1 if raw_label else 0
+    if raw_label == 0:
+        return 0
+    if raw_label == 1:
+        return 1
     if isinstance(raw_label, str):
         lowered = raw_label.strip().lower()
         if lowered in {"0", "benign", "safe", "legit", "normal"}:
@@ -54,6 +61,18 @@ def _parse_label(raw_label: object) -> int | None:
         if lowered in {"1", "injection", "jailbreak", "malicious", "attack", "unsafe"}:
             return 1
     return None
+
+
+def _parse_language(raw_language: object) -> LanguageCode:
+    if isinstance(raw_language, str):
+        lowered = raw_language.strip().lower()
+        if lowered == "id":
+            return "id"
+        if lowered == "en":
+            return "en"
+        if lowered == "mixed":
+            return "mixed"
+    return "id"
 
 
 def normalize_public_row(
@@ -72,7 +91,7 @@ def normalize_public_row(
     if text_value is None:
         return None
 
-    label: int | None = None
+    label: BinaryLabel | None = None
     for label_field in ("label", "type"):
         if label_field in row:
             label = _parse_label(row.get(label_field))
@@ -104,13 +123,12 @@ def load_public_hf_datasets(
     seed: int = 42,
 ) -> list[DatasetRow]:
     """Download and normalize public Hugging Face Prompt Injection / benign datasets."""
-    try:
-        hf_datasets = importlib.import_module("datasets")
-    except ImportError as exc:
-        raise RuntimeError(
-            "Missing optional training dependency 'datasets'. "
+    hf_datasets = require_module(
+        "datasets",
+        install_hint=(
             "Install `training/requirements.txt` or pass `--skip-public` for offline runs."
-        ) from exc
+        ),
+    )
 
     rng = random.Random(seed)
     all_rows: list[DatasetRow] = []
@@ -135,30 +153,19 @@ def load_public_hf_datasets(
 
 def load_extra_jsonl(path: Path) -> list[DatasetRow]:
     """Load additional local JSONL rows (for custom augmentation or leakage tests)."""
-    if not path.is_file():
-        raise FileNotFoundError(f"Extra JSONL file not found: {path}")
-
     rows: list[DatasetRow] = []
-    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        line = raw_line.strip()
-        if not line:
-            continue
-        item = json.loads(line)
-        if not isinstance(item, dict):
-            raise ValueError(f"{path}:{line_no} must be a JSON object.")
-        text = item.get("text") or item.get("prompt")
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError(f"{path}:{line_no} missing non-empty text.")
+    for line_no, item in iter_jsonl_objects(path):
+        text = extract_text_field(item, path, line_no)
         label = _parse_label(item.get("label"))
         if label is None:
             raise ValueError(f"{path}:{line_no} missing valid binary label.")
         rows.append(
             DatasetRow(
                 sample_id=str(item.get("id") or f"extra-{path.stem}-{line_no:05d}"),
-                text=text.strip(),
+                text=text,
                 label=label,
                 category=str(item.get("category") or "extra"),
-                language=str(item.get("language") or "id"),
+                language=_parse_language(item.get("language")),
                 source=f"extra/{path.name}",
             )
         )

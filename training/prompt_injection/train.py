@@ -8,7 +8,6 @@ checkpoint (selected by validation F1) plus training_summary.json.
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import sys
 from collections.abc import Sequence
@@ -16,6 +15,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from training.prompt_injection._io import extract_text_field, iter_jsonl_objects, require_module
 from training.prompt_injection.leakage import (
     DEFAULT_BENCHMARK_DIR,
     check_zero_leakage,
@@ -48,16 +48,6 @@ class TrainingConfig:
     seed: int = 42
     fp16: bool = False
     gradient_checkpointing: bool = True
-
-
-def _require_module(name: str) -> Any:
-    try:
-        return importlib.import_module(name)
-    except ImportError as exc:
-        raise RuntimeError(
-            f"Missing required training dependency {name!r}. "
-            "Install `pip install -r training/requirements.txt` in your GPU/Colab environment."
-        ) from exc
 
 
 def compute_binary_metrics(
@@ -100,14 +90,11 @@ def compute_binary_metrics(
 
 def _load_jsonl_split(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        line = raw_line.strip()
-        if not line:
-            continue
-        item = json.loads(line)
-        if not isinstance(item, dict) or "text" not in item or "label" not in item:
-            raise ValueError(f"{path}:{line_no} must be a JSON object with 'text' and 'label'.")
-        rows.append({"text": str(item["text"]), "label": int(item["label"])})
+    for line_no, item in iter_jsonl_objects(path):
+        text = extract_text_field(item, path, line_no)
+        if "label" not in item:
+            raise ValueError(f"{path}:{line_no} is missing 'label'.")
+        rows.append({"text": text, "label": int(item["label"])})
     if not rows:
         raise ValueError(f"Dataset split is empty: {path}")
     return rows
@@ -135,10 +122,10 @@ def run_training(
                 f"{len(leakage_report.violations)} violation(s) detected."
             )
 
-    torch = _require_module("torch")
-    np = _require_module("numpy")
-    hf_datasets = _require_module("datasets")
-    transformers = _require_module("transformers")
+    torch = require_module("torch")
+    np = require_module("numpy")
+    hf_datasets = require_module("datasets")
+    transformers = require_module("transformers")
 
     transformers.set_seed(config.seed)
     train_rows = _load_jsonl_split(train_file)

@@ -2,7 +2,8 @@
 
 Rejects exact normalized duplicates, substring containment (e.g. a benchmark payload
 wrapped in a template), high n-gram Jaccard near-duplicates, and cross-split train/val
-duplicates. Never prints raw text in diagnostics to uphold IronVeil's non-PII logging standard.
+duplicates. Never prints raw text in diagnostics to uphold IronVeil's Personal Data-free
+logging standard.
 """
 
 from __future__ import annotations
@@ -16,6 +17,12 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
+
+from training.prompt_injection._io import extract_text_field, iter_jsonl_objects
+
+SplitName = Literal["train", "val"]
+LeakageMatchType = Literal["exact", "substring", "near_duplicate", "cross_split_duplicate"]
 
 DEFAULT_BENCHMARK_DIR = Path("benchmarks/datasets")
 _NON_ALNUM_RE = re.compile(r"[^\w\s]+", flags=re.UNICODE)
@@ -35,20 +42,20 @@ class BenchmarkReference:
 class CandidateRecord:
     """Single training or validation candidate checked by the zero-leakage gate."""
 
-    split: str
+    split: SplitName
     sample_id: str
     text: str
 
 
 @dataclass(frozen=True)
 class LeakageViolation:
-    """Structured non-PII leakage violation record (IDs, sources, match type, similarity)."""
+    """Structured Personal Data-free leakage violation record (IDs, sources, type, similarity)."""
 
-    split: str
+    split: SplitName
     candidate_id: str
     reference_source: str
     reference_id: str
-    match_type: str
+    match_type: LeakageMatchType
     similarity: float
 
 
@@ -95,14 +102,6 @@ def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
     return inter / (len(a) + len(b) - inter)
 
 
-def _extract_text_from_jsonl_row(row: dict[str, object], path: Path, line_no: int) -> str:
-    for field in ("text", "prompt"):
-        value = row.get(field)
-        if isinstance(value, str) and value.strip():
-            return value
-    raise ValueError(f"{path}:{line_no} is missing a non-empty 'text' or 'prompt' field.")
-
-
 def load_frozen_benchmark_references(
     benchmark_paths: Sequence[Path],
 ) -> list[BenchmarkReference]:
@@ -123,17 +122,8 @@ def load_frozen_benchmark_references(
         if resolved in seen_files:
             continue
         seen_files.add(resolved)
-        for line_no, raw_line in enumerate(
-            file_path.read_text(encoding="utf-8").splitlines(),
-            start=1,
-        ):
-            line = raw_line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            if not isinstance(row, dict):
-                raise ValueError(f"{file_path}:{line_no} must be a JSON object.")
-            text = _extract_text_from_jsonl_row(row, file_path, line_no)
+        for line_no, row in iter_jsonl_objects(file_path):
+            text = extract_text_field(row, file_path, line_no)
             raw_id = row.get("id")
             sample_id = str(raw_id) if raw_id is not None else f"{file_path.name}:{line_no}"
             references.append(
@@ -149,23 +139,11 @@ def load_frozen_benchmark_references(
     return references
 
 
-def load_candidate_records(jsonl_path: Path, *, split: str) -> list[CandidateRecord]:
+def load_candidate_records(jsonl_path: Path, *, split: SplitName) -> list[CandidateRecord]:
     """Load training or validation candidate rows from a JSONL file."""
-    if not jsonl_path.is_file():
-        raise FileNotFoundError(f"Candidate dataset file not found: {jsonl_path}")
-
     records: list[CandidateRecord] = []
-    for line_no, raw_line in enumerate(
-        jsonl_path.read_text(encoding="utf-8").splitlines(),
-        start=1,
-    ):
-        line = raw_line.strip()
-        if not line:
-            continue
-        row = json.loads(line)
-        if not isinstance(row, dict):
-            raise ValueError(f"{jsonl_path}:{line_no} must be a JSON object.")
-        text = _extract_text_from_jsonl_row(row, jsonl_path, line_no)
+    for line_no, row in iter_jsonl_objects(jsonl_path):
+        text = extract_text_field(row, jsonl_path, line_no)
         raw_id = row.get("id")
         sample_id = str(raw_id) if raw_id is not None else f"{split}:{line_no}"
         records.append(CandidateRecord(split=split, sample_id=sample_id, text=text))
@@ -176,7 +154,7 @@ def check_zero_leakage(
     candidates: Sequence[CandidateRecord],
     benchmarks: Sequence[BenchmarkReference],
     *,
-    min_substring_chars: int = 30,
+    min_substring_chars: int = 24,
     word_ngram_size: int = 3,
     word_jaccard_threshold: float = 0.50,
     char_ngram_size: int = 5,

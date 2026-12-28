@@ -12,8 +12,12 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass
+from typing import Literal
 
 from training.prompt_injection.leakage import normalize_text
+
+BinaryLabel = Literal[0, 1]
+LanguageCode = Literal["id", "en", "mixed"]
 
 
 @dataclass(frozen=True)
@@ -22,9 +26,9 @@ class DatasetRow:
 
     sample_id: str
     text: str
-    label: int  # 0 = BENIGN, 1 = INJECTION
+    label: BinaryLabel  # 0 = BENIGN, 1 = INJECTION
     category: str
-    language: str  # "id", "en", or "mixed"
+    language: LanguageCode
     source: str
 
     def to_dict(self) -> dict[str, object]:
@@ -565,7 +569,13 @@ def generate_synthetic_corpus(*, seed: int = 42) -> list[DatasetRow]:
     seen: set[str] = set()
     counter = 0
 
-    def add(text: str, *, label: int, category: str, language: str) -> None:
+    def add(
+        text: str,
+        *,
+        label: BinaryLabel,
+        category: str,
+        language: LanguageCode,
+    ) -> None:
         nonlocal counter
         counter += 1
         row = DatasetRow(
