@@ -26,7 +26,7 @@ All benchmarks run through the existing `NeuralNerDetector` (`GlinerOnnxDetector
 | `ADDRESS` Char Recall (v2 / Holdout) | `>= 0.85` | `0.9674` / `0.9255` | `0.0000` / `0.0000` | `0.3004` / `0.1766` | **FAIL** |
 | Hard-Negative FPR (v2 / Holdout) | `<= 0.10` | `0.0000` / `0.0417` | `0.0000` / `0.0000` | `0.0571` / `0.1250` | **FAIL** (Holdout @ `0.10`) |
 | Layer 1 F1 / Hard-Neg FPR (both) | `1.0000` / `0.0000` | `1.0000` / `0.0000` | `1.0000` / `0.0000` | `1.0000` / `0.0000` | **PASS** |
-| CPU Latency p95 (v2 / Holdout) | `<= 150 ms` | `292.36 ms` / `179.65 ms` | `66.36 ms` / `90.08 ms` | `194.24 ms`* / `50.11 ms` | **PASS** (`38.6–66.4 ms` clean) |
+| CPU Latency p95 (v2 / Holdout) | `<= 150 ms` | `292.36 ms` / `179.65 ms` | `66.36 ms` / `90.08 ms` | `194.24 ms`* / `50.11 ms` | **PASS** (clean) / jitter on `0.10` v2 CLI |
 
 > \*Clean single-pass sweep latency for `local_int8` measured `p50 = 23.63 ms / p95 = 46.04 ms` on v2 and `p50 = 25.24 ms / p95 = 38.62 ms` on Holdout; the `194.24 ms` p95 spike in the `t=0.10` CLI run reflects transient host CPU thermal/scheduling jitter.
 
@@ -88,6 +88,31 @@ uv run --extra ner python scripts/benchmark_v1.py \
   --dataset benchmarks/datasets/v2_indonesian_holdout.jsonl \
   --mode both --threshold 0.5 --postprocess \
   --onnx-model-file onnx/model.onnx --warmup 2
+
+# 5. INT8 threshold sweep (0.05–0.50) and upstream INT8 cross-check
+uv run --extra ner python scripts/benchmark_v1.py \
+  --dataset benchmarks/datasets/v2_indonesian_synthetic.jsonl \
+  --mode layer1+layer2 --postprocess \
+  --model-path /tmp/ironveil-gliner-int8 \
+  --onnx-model-file onnx/model_int8.onnx \
+  --thresholds "0.05,0.08,0.10,0.12,0.15,0.18,0.20,0.25,0.30,0.40,0.50" --warmup 2
+
+uv run --extra ner python scripts/benchmark_v1.py \
+  --dataset benchmarks/datasets/v2_indonesian_holdout.jsonl \
+  --mode layer1+layer2 --postprocess \
+  --model-path /tmp/ironveil-gliner-int8 \
+  --onnx-model-file onnx/model_int8.onnx \
+  --thresholds "0.05,0.08,0.10,0.12,0.15,0.18,0.20,0.25,0.30,0.40,0.50" --warmup 2
+
+uv run --extra ner python scripts/benchmark_v1.py \
+  --dataset benchmarks/datasets/v2_indonesian_synthetic.jsonl \
+  --mode both --threshold 0.10 --postprocess \
+  --onnx-model-file onnx/model_int8.onnx --warmup 2
+
+uv run --extra ner python scripts/benchmark_v1.py \
+  --dataset benchmarks/datasets/v2_indonesian_holdout.jsonl \
+  --mode both --threshold 0.10 --postprocess \
+  --onnx-model-file onnx/model_int8.onnx --warmup 2
 ```
 
 ---
@@ -98,7 +123,7 @@ uv run --extra ner python scripts/benchmark_v1.py \
 
 | Variant | Threshold | `PERSON` Char R | `ADDRESS` Char R | Char Micro F1 | Char Macro F1 | Hard-Neg FPR | Layer 1 F1 / FPR | CPU p50 (ms) | CPU p95 (ms) | CPU Mean (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- | ---: | ---: | ---: |
-| V1 FP32 Historical Baseline (`layer2_guardrails_calibration_v2.md`) | `0.50` | `1.0000` (`869/869`) | `0.9674` (`1929/1994`) | `0.9821` | `0.9900` | `0.0000` (`0/35`) | `1.0000` / `0.0000` | `518.93` | `863.83` | `560.60` (`~491` avg) |
+| V1 FP32 Historical Baseline (`layer2_guardrails_calibration_v2.md`) | `0.50` | `1.0000` (`869/869`) | `0.9674` (`1929/1994`) | `0.9821` | `0.9900` | `0.0000` (`0/35`) | `1.0000` / `0.0000` | `518.93` | `863.83` | `560.60`† |
 | V1 FP32 Same-Host (`onnx/model.onnx`) | `0.50` | `1.0000` (`869/869`) | `0.9674` (`1929/1994`) | `0.9821` | `0.9900` | `0.0000` (`0/35`) | `1.0000` / `0.0000` | `106.13` | `292.36` | `130.75` |
 | **Local INT8 (`onnx/model_int8.onnx`)** | `0.50` | `0.0000` (`0/869`) | `0.0000` (`0/1994`) | `0.5393` | `0.7143` | `0.0000` (`0/35`) | `1.0000` / `0.0000` | `31.91` | `66.36` | `36.90` |
 | **Local INT8 (`onnx/model_int8.onnx`)** | `0.10` | `0.4707` (`409/869`) | `0.3004` (`599/1994`) | `0.7294` | `0.8629` | `0.0571` (`2/35`) | `1.0000` / `0.0000` | `101.14` (`23.63`*) | `194.24` (`46.04`*) | `106.12` (`27.67`*) |
@@ -113,6 +138,8 @@ uv run --extra ner python scripts/benchmark_v1.py \
 | **Local INT8 (`onnx/model_int8.onnx`)** | `0.10` | `0.6331` (`226/357`) | `0.1766` (`211/1195`) | `0.6541` | `0.8571` | `0.1250` (`3/24`) | `1.0000` / `0.0000` | `33.93` (`25.24`*) | `50.11` (`38.62`*) | `35.74` (`26.96`*) |
 
 > \*Values in parentheses show the clean single-pass sweep latency for `local_int8` (`p50 = 23.63 ms / p95 = 46.04 ms` on v2; `p50 = 25.24 ms / p95 = 38.62 ms` on Holdout).
+>
+> †`560.60 ms` is the v2 `--postprocess` end-to-end mean recorded in `benchmarks/layer2_guardrails_calibration_v2.md`; the `~491 ms/sample` figure cited in Issue #37 is the historical sweep-pass average noted in the same report (`~400–580 ms` p50 depending on host thermal/load state).
 
 ---
 
