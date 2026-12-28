@@ -785,6 +785,31 @@ async def test_proxy_streaming_preserves_explicit_tenant_stream_options() -> Non
     assert upstream.received_payloads[0]["stream_options"] == {"include_usage": False}
 
 
+async def test_proxy_streaming_injects_stream_options_when_null() -> None:
+    upstream = FakeUpstream(stream_lines=[_sse_data_line("Halo"), "data: [DONE]"])
+    proxy = RequestProxy(
+        privacy_engine=_StubPrivacyEngine(),
+        ephemeral_vault=InMemoryVault(),
+        upstream_client=upstream,
+        audit_logger=InMemoryAuditLogger(),
+        token_budget_store=InMemoryTokenBudgetStore(),
+    )
+
+    outcome = await proxy.execute(
+        tenant=_make_tenant(),
+        payload={
+            "model": "gpt-4o-mini",
+            "stream": True,
+            "stream_options": None,
+            "messages": [{"role": "user", "content": "Halo"}],
+        },
+    )
+
+    assert isinstance(outcome, ProxyStreamOutcome)
+    _ = [event async for event in outcome.events]
+    assert upstream.received_payloads[0]["stream_options"] == {"include_usage": True}
+
+
 async def test_proxy_rejects_with_429_and_retry_after_when_budget_exhausted() -> None:
     now = datetime(2026, 12, 31, 23, 59, 0, tzinfo=UTC)
     budget_store = InMemoryTokenBudgetStore()

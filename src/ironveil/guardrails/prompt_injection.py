@@ -94,14 +94,17 @@ def _resolve_onnx_model_file(
     return DEFAULT_PROMPT_INJECTION_ONNX_FILE
 
 
-def _resolve_injection_label_index(config_path: Path | None) -> int:
-    if config_path is None or not config_path.is_file():
-        return 1
+def _resolve_injection_label_index(config_path: Path) -> int:
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Prompt Injection model config.json not found: {config_path}")
     try:
         raw = json.loads(config_path.read_text(encoding="utf-8"))
     except Exception as exc:
-        logger.warning("prompt_injection_config_parse_failed error=%s", type(exc).__name__)
-        return 1
+        raise ValueError(
+            f"Failed to parse Prompt Injection config.json: {type(exc).__name__}"
+        ) from exc
+    if not isinstance(raw, Mapping):
+        raise ValueError("Prompt Injection config.json root must be a JSON object.")
     id2label = raw.get("id2label")
     if isinstance(id2label, Mapping):
         for key, value in id2label.items():
@@ -110,7 +113,7 @@ def _resolve_injection_label_index(config_path: Path | None) -> int:
                     return int(key)
                 except (TypeError, ValueError):
                     continue
-    return 1
+    raise ValueError("Prompt Injection config.json id2label does not define an INJECTION label.")
 
 
 class _DefaultOnnxRunner:
@@ -172,7 +175,7 @@ def _default_model_loader(
         model_file = base / onnx_model_file
         if not model_file.is_file():
             raise FileNotFoundError(f"ONNX model file not found: {model_file}")
-        config_file: Path | None = base / "config.json"
+        config_file = base / "config.json"
     else:
         model_file = Path(
             hf_hub_download(
@@ -181,21 +184,13 @@ def _default_model_loader(
                 local_files_only=False,
             )
         )
-        try:
-            config_file = Path(
-                hf_hub_download(
-                    repo_id=source,
-                    filename="config.json",
-                    local_files_only=False,
-                )
+        config_file = Path(
+            hf_hub_download(
+                repo_id=source,
+                filename="config.json",
+                local_files_only=False,
             )
-        except Exception as exc:
-            logger.warning(
-                "prompt_injection_config_download_failed source=%s error=%s",
-                source,
-                type(exc).__name__,
-            )
-            config_file = None
+        )
 
     injection_index = _resolve_injection_label_index(config_file)
     session = ort.InferenceSession(str(model_file), providers=["CPUExecutionProvider"])

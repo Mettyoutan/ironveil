@@ -441,7 +441,7 @@ class RequestProxy:
             ingress_overhead_ms = int(ingress_overhead_seconds * 1000)
 
             if is_streaming:
-                if "stream_options" not in sanitized_payload:
+                if sanitized_payload.get("stream_options") is None:
                     stream_payload: dict[str, Any] = {
                         **sanitized_payload,
                         "stream_options": {"include_usage": True},
