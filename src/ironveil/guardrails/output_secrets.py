@@ -17,6 +17,7 @@ _DEFAULT_SECRET_DETECTOR = SecretDetector()
 _PEM_BEGIN_MARKER = "-----BEGIN"
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 _BEARER_TAIL_RE = re.compile(r"(?i)\bBearer(?:\s+\S*)?$")
+_JWT_TAIL_RE = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_.-]*$")
 
 
 @dataclass(frozen=True)
@@ -65,14 +66,27 @@ def _last_whitespace_end(text: str) -> int:
     return 0
 
 
+def _find_earliest_unclosed_pem_start(text: str) -> int:
+    """Return the start index of the earliest unclosed PEM block, or -1 if none."""
+    pos = 0
+    while True:
+        start = text.find(_PEM_BEGIN_MARKER, pos)
+        if start == -1:
+            return -1
+        end_match = _PEM_END_RE.search(text, start)
+        if end_match is None:
+            return start
+        pos = end_match.end()
+
+
 def redact_chat_completion_secrets(
     payload: dict[str, Any],
     *,
     secret_detector: SecretDetector | None = None,
 ) -> OutputRedactionResult:
-    """Scan assistant message content in a completion payload and redact Secrets in-place.
+    """Scan assistant message content and replace detected Secrets in a copy of ``payload``.
 
-    Returns an ``OutputRedactionResult`` without mutating the input ``payload``.
+    Never mutates the input ``payload``; returns it unchanged when no Secrets are detected.
     """
     choices = payload.get("choices")
     if not isinstance(choices, list):
@@ -154,13 +168,13 @@ class StreamSecretRedactor:
         self._buffer = ""
 
         in_unclosed_pem = False
-        pem_start = buf.rfind(_PEM_BEGIN_MARKER)
-        if pem_start != -1 and _PEM_END_RE.search(buf, pem_start) is None:
+        pem_start = _find_earliest_unclosed_pem_start(buf)
+        bearer_match = _BEARER_TAIL_RE.search(buf)
+        if pem_start != -1:
             in_unclosed_pem = True
             safe_cut = _last_whitespace_end(buf[:pem_start])
         else:
             safe_cut = _last_whitespace_end(buf)
-            bearer_match = _BEARER_TAIL_RE.search(buf)
             if bearer_match is not None:
                 safe_cut = min(safe_cut, bearer_match.start())
 
@@ -173,10 +187,28 @@ class StreamSecretRedactor:
             self._buffer = buf
             return ""
 
+        spans = self._detector.detect(buf)
+
+        # Keep a live growing Secret (touching len(buf)) or in-progress JWT intact up to
+        # max_pem_buffer so long JWTs or Bearer tokens are never sliced across window bounds.
+        growing_spans = [span for span in spans if span.end == len(buf)]
+        jwt_match = _JWT_TAIL_RE.search(buf)
+        if (growing_spans or jwt_match is not None) and len(buf) <= self._max_pem_buffer:
+            hold_candidates = [span.start for span in growing_spans]
+            if jwt_match is not None:
+                hold_candidates.append(jwt_match.start())
+            hold_from = min(hold_candidates)
+            if bearer_match is not None and bearer_match.start() < hold_from:
+                hold_from = bearer_match.start()
+            if hold_from > 0:
+                self._buffer = buf[hold_from:]
+                return self._redact_segment(buf[:hold_from])
+            self._buffer = buf
+            return ""
+
         # Bounded sliding-window flush when no whitespace boundary exists within limit.
         overlap = max(1, self._window_size // 2)
         emit_end = len(buf) - overlap
-        spans = self._detector.detect(buf)
         for span in spans:
             if span.start < emit_end < span.end:
                 if span.start > 0:
@@ -184,6 +216,13 @@ class StreamSecretRedactor:
                 elif span.end < len(buf):
                     emit_end = span.end
                 break
+        if bearer_match is not None and bearer_match.start() < emit_end:
+            emit_end = bearer_match.start()
+        if emit_end == 0:
+            if len(buf) <= self._max_pem_buffer:
+                self._buffer = buf
+                return ""
+            emit_end = len(buf) - overlap
 
         self._buffer = buf[emit_end:]
         return self._redact_segment(buf[:emit_end])

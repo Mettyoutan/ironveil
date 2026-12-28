@@ -302,3 +302,38 @@ async def test_rehydrate_sse_stream_redacts_secrets_when_mapping_is_empty() -> N
     )
     assert combined == "DB: <REDACTED_SECRET_1>"
     assert reported_counts[-1] == 1
+
+
+def test_stream_secret_redactor_preserves_bearer_keyword_past_window_size() -> None:
+    redactor = StreamSecretRedactor(window_size=32)
+    low_entropy_bearer = "a" * 48
+    chunks = ["Bearer ", low_entropy_bearer[:20], low_entropy_bearer[20:], " done."]
+
+    emitted = "".join(redactor.feed(c) for c in chunks) + redactor.flush()
+
+    assert emitted == "Bearer <REDACTED_SECRET_1> done."
+    assert redactor.secrets_redacted == 1
+
+
+def test_stream_secret_redactor_does_not_slice_long_jwt_past_window_size() -> None:
+    redactor = StreamSecretRedactor(window_size=64)
+    chunks = [SYNTHETIC_JWT[i : i + 25] for i in range(0, len(SYNTHETIC_JWT), 25)]
+
+    emitted = "".join(redactor.feed(c) for c in chunks) + redactor.flush()
+
+    assert emitted == "<REDACTED_SECRET_1>"
+    assert redactor.secrets_redacted == 1
+
+
+def test_stream_secret_redactor_does_not_flush_earlier_unclosed_pem_on_second_begin() -> None:
+    redactor = StreamSecretRedactor()
+    chunks = [
+        "Key:\n-----BEGIN PRIVATE KEY-----\nMIIEpart1\n",
+        "-----BEGIN INNER NOTE-----\nMIIEpart2\n",
+        "-----END PRIVATE KEY-----\nDone.",
+    ]
+
+    emitted = "".join(redactor.feed(c) for c in chunks) + redactor.flush()
+
+    assert emitted == "Key:\n<REDACTED_SECRET_1>\nDone."
+    assert redactor.secrets_redacted == 1

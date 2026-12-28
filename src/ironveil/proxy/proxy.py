@@ -527,9 +527,12 @@ class RequestProxy:
                                 await _handle_token_usage(captured_usage, log_missing=True)
                             finally:
                                 final_outcome: AuditOutcome = (
-                                    "masked"
-                                    if stream_outcome == "allowed" and egress_secrets_redacted > 0
-                                    else stream_outcome
+                                    stream_outcome
+                                    if stream_outcome == "upstream_error"
+                                    else resolve_success_outcome(
+                                        total_entities_masked=entities_masked,
+                                        secrets_redacted=secrets_redacted + egress_secrets_redacted,
+                                    )
                                 )
                                 await _record_audit(
                                     final_outcome,

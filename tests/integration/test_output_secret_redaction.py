@@ -59,7 +59,7 @@ def test_non_stream_redacts_leaked_secrets_promotes_outcome_and_keeps_ingress_he
     assert resp.headers["X-IronVeil-Entities-Masked"] == "0"
     assert resp.headers["X-IronVeil-Secrets-Redacted"] == "0"
 
-    # Tenant prompt must not be modified with canary tokens.
+    # Tenant Request must not be modified with canary tokens.
     assert len(upstream.received_payloads) == 1
     assert upstream.received_payloads[0]["messages"] == original_messages
 
@@ -81,7 +81,7 @@ def test_non_stream_redacts_leaked_secrets_promotes_outcome_and_keeps_ingress_he
     assert LEAKED_DB_URI not in serialized
 
 
-def test_non_stream_combines_ingress_and_egress_secrets_and_preserves_rehydrated_pii() -> None:
+def test_non_stream_combines_ingress_and_egress_secrets_and_preserves_personal_data() -> None:
     upstream = FakeUpstream(
         response=UpstreamResponse(
             status_code=200,
@@ -266,3 +266,62 @@ def test_sse_stream_combines_rehydration_and_split_secret_redaction() -> None:
     assert record.outcome == "masked"
     # Ingress (1) + egress (1) = 2.
     assert record.secrets_redacted == 2
+
+
+def test_sse_stream_redacts_strictly_before_rehydration() -> None:
+    secret_like_personal_data = "sk-proj-restoredSsePersonalDataMustStayIntact99"
+
+    class _FixedMaskPrivacyEngine:
+        def mask_messages(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            strict_block_secrets: bool = False,
+        ) -> MaskResult:
+            return MaskResult(
+                messages=[{"role": "user", "content": "Data <IV_CUSTOM_1>"}],
+                mapping={"<IV_CUSTOM_1>": secret_like_personal_data},
+                entity_counts={"CUSTOM": 1},
+                total_entities_masked=1,
+                secrets_redacted=0,
+            )
+
+        def is_ready(self) -> bool:
+            return True
+
+    stream_lines = [
+        sse_data_line("Data <IV_CUS", include_role=True),
+        "",
+        sse_data_line("TOM_1>, leak sk-proj-leakedOutput"),
+        "",
+        sse_data_line("SecretKeyValue9876543210"),
+        "",
+        sse_data_line(None, finish_reason="stop"),
+        "",
+        "data: [DONE]",
+        "",
+    ]
+    upstream = FakeUpstream(stream_lines=stream_lines)
+    harness = build_test_app(
+        tenant_name="Ordering Proof SSE",
+        privacy_engine=_FixedMaskPrivacyEngine(),
+        upstream=upstream,
+    )
+
+    with TestClient(harness.app) as client:
+        resp = client.post(
+            "/v1/chat/completions",
+            headers=harness.auth_headers,
+            json={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "cek"}],
+            },
+        )
+
+    assert resp.status_code == 200
+    assert (
+        _reassemble_sse_content(resp.text)
+        == f"Data {secret_like_personal_data}, leak <REDACTED_SECRET_1>"
+    )
+    assert harness.audit.records[0].secrets_redacted == 1

@@ -41,6 +41,21 @@ def _build_flush_chunk(
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def _flush_choice_tail(
+    idx: int,
+    secret_redactors: dict[int, StreamSecretRedactor],
+    rehydrators: dict[int, StreamRehydrator],
+    mapping: Mapping[str, str],
+    get_rehydrator: Callable[[int], StreamRehydrator],
+) -> str:
+    """Flush output Secret Redaction first, then feed into and flush Rehydration."""
+    secret_tail = secret_redactors[idx].flush() if idx in secret_redactors else ""
+    if mapping and (secret_tail or idx in rehydrators):
+        rehydrator = get_rehydrator(idx)
+        return (rehydrator.feed(secret_tail) if secret_tail else "") + rehydrator.flush()
+    return secret_tail
+
+
 def _flush_pending_chunks(
     secret_redactors: dict[int, StreamSecretRedactor],
     rehydrators: dict[int, StreamRehydrator],
@@ -50,12 +65,7 @@ def _flush_pending_chunks(
 ) -> list[str]:
     events: list[str] = []
     for idx in sorted(set(secret_redactors) | set(rehydrators)):
-        secret_tail = secret_redactors[idx].flush() if idx in secret_redactors else ""
-        if mapping and (secret_tail or idx in rehydrators):
-            rehydrator = get_rehydrator(idx)
-            tail = (rehydrator.feed(secret_tail) if secret_tail else "") + rehydrator.flush()
-        else:
-            tail = secret_tail
+        tail = _flush_choice_tail(idx, secret_redactors, rehydrators, mapping, get_rehydrator)
         if tail:
             events.append(_build_flush_chunk(idx, tail, last_meta))
     return events
@@ -175,16 +185,9 @@ async def rehydrate_sse_stream(
                     elif finish_reason is not None and (
                         idx in secret_redactors or idx in rehydrators
                     ):
-                        secret_tail = (
-                            secret_redactors[idx].flush() if idx in secret_redactors else ""
+                        tail = _flush_choice_tail(
+                            idx, secret_redactors, rehydrators, mapping, get_rehydrator
                         )
-                        if mapping and (secret_tail or idx in rehydrators):
-                            rehydrator = get_rehydrator(idx)
-                            tail = (
-                                rehydrator.feed(secret_tail) if secret_tail else ""
-                            ) + rehydrator.flush()
-                        else:
-                            tail = secret_tail
                         if tail:
                             if isinstance(delta, dict):
                                 delta["content"] = tail

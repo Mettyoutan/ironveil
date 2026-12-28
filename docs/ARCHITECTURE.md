@@ -56,7 +56,7 @@ flowchart LR
 Returned on every `/v1/chat/completions` response:
 - `X-IronVeil-Request-Id`: UUIDv4 for tracing and audit correlation.
 - `X-IronVeil-Entities-Masked`: Integer count of masked Personal Data spans (never values).
-- `X-IronVeil-Secrets-Redacted`: Integer count of redacted Secrets.
+- `X-IronVeil-Secrets-Redacted`: Integer count of ingress redacted Secrets (total ingress + egress count is recorded in `audit_logs.secrets_redacted`).
 - `X-IronVeil-Overhead-Ms`: Proxy ingress processing time in milliseconds.
 
 Additional error-specific headers:
