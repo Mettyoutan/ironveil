@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from ironveil.privacy.ner_onnx import _resolve_onnx_model_file
 from ironveil.privacy.postprocess import postprocess_neural_spans
 from ironveil.privacy.primitives import (
     DetectedSpan,
@@ -49,22 +50,6 @@ class _TokenClassificationRunner(Protocol):
 
 
 TokenClassificationNerLoader = Callable[[str, str, bool], _TokenClassificationRunner]
-
-
-def _resolve_onnx_model_file(
-    *,
-    model_path: str | Path | None,
-    explicit_file: str | None,
-) -> str:
-    if explicit_file:
-        return explicit_file
-    if model_path is not None:
-        base = Path(model_path)
-        if (base / DEFAULT_TOKEN_NER_ONNX_FILE).is_file():
-            return DEFAULT_TOKEN_NER_ONNX_FILE
-        if (base / "model.onnx").is_file():
-            return "model.onnx"
-    return DEFAULT_TOKEN_NER_ONNX_FILE
 
 
 def _parse_bio_tag(raw_label: str) -> tuple[str, str | None]:
@@ -263,10 +248,14 @@ class _DefaultTokenClassificationRunner:
             text,
             return_tensors="np",
             return_offsets_mapping=True,
+            return_overflowing_tokens=True,
             truncation=True,
             max_length=self._max_length,
+            stride=64,
+            padding=True,
         )
         raw_offsets = encoded.pop("offset_mapping")
+        encoded.pop("overflow_to_sample_mapping", None)
         feeds = {
             name: np.asarray(value, dtype=np.int64)
             for name, value in encoded.items()
@@ -274,25 +263,40 @@ class _DefaultTokenClassificationRunner:
         }
         outputs = self._session.run(None, feeds)
         logits = np.asarray(outputs[0], dtype=np.float64)
-        if logits.ndim == 3:
-            seq_logits = logits[0].tolist()
-        elif logits.ndim == 2:
-            seq_logits = logits.tolist()
-        else:
+        if logits.ndim == 2:
+            logits = logits[np.newaxis, :, :]
+        elif logits.ndim != 3:
             raise ValueError(f"Unexpected token logits rank: {logits.ndim}")
 
         offsets_arr = np.asarray(raw_offsets)
-        if offsets_arr.ndim == 3:
-            offsets_seq = offsets_arr[0].tolist()
-        elif offsets_arr.ndim == 2:
-            offsets_seq = offsets_arr.tolist()
-        else:
+        if offsets_arr.ndim == 2:
+            offsets_arr = offsets_arr[np.newaxis, :, :]
+        elif offsets_arr.ndim != 3:
             raise ValueError(f"Unexpected offset_mapping rank: {offsets_arr.ndim}")
 
-        offsets = tuple((int(pair[0]), int(pair[1])) for pair in offsets_seq)
+        merged_offsets: list[tuple[int, int]] = []
+        merged_logits: list[tuple[float, ...]] = []
+        last_covered_end = 0
+
+        for win_idx in range(logits.shape[0]):
+            win_offsets = offsets_arr[win_idx].tolist()
+            win_logits = logits[win_idx].tolist()
+            for pair, row in zip(win_offsets, win_logits, strict=True):
+                start, end = int(pair[0]), int(pair[1])
+                if end <= start:
+                    merged_offsets.append((0, 0))
+                    merged_logits.append(tuple(float(v) for v in row))
+                    continue
+                if win_idx > 0 and start < last_covered_end:
+                    continue
+                merged_offsets.append((start, end))
+                merged_logits.append(tuple(float(v) for v in row))
+                if end > last_covered_end:
+                    last_covered_end = end
+
         return TokenPredictionBatch(
-            offsets=offsets,
-            logits=tuple(tuple(float(v) for v in row) for row in seq_logits),
+            offsets=tuple(merged_offsets),
+            logits=tuple(merged_logits),
             id2label=self._id2label,
         )
 

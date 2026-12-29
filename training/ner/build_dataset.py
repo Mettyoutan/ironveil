@@ -125,6 +125,48 @@ def _tokens_and_bio_to_per_sample(
     )
 
 
+def _load_public_indonlu_per(
+    *,
+    max_samples: int = 1500,
+    seed: int = 42,
+) -> list[NerSample]:
+    """Load IndoNLU `nerp` PER-only samples if available in the active datasets environment."""
+    if max_samples <= 0:
+        return []
+    hf_datasets = require_module("datasets")
+    rng = random.Random(seed)
+    try:
+        ds = hf_datasets.load_dataset("indonlp/indonlu", "nerp", split="train")
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(
+            f"Note: Skipping IndoNLU nerp public dataset ({type(exc).__name__}); "
+            "using WikiANN + synthetic corpus.",
+            file=sys.stderr,
+        )
+        return []
+
+    tag_feature = ds.features["ner_tags"].feature
+    tag_names = list(getattr(tag_feature, "names", []))
+    if not tag_names:
+        return []
+
+    samples: list[NerSample] = []
+    for idx, row in enumerate(ds):
+        sample = _tokens_and_bio_to_per_sample(
+            sample_id=f"indonlu_nerp_{idx:06d}",
+            tokens=row["tokens"],
+            ner_tags=row["ner_tags"],
+            tag_names=tag_names,
+            language="id",
+            source="indonlu:nerp",
+        )
+        if sample is not None:
+            samples.append(sample)
+
+    rng.shuffle(samples)
+    return samples[:max_samples]
+
+
 def _load_public_wikiann_per(
     *,
     max_id_samples: int = 2000,
@@ -213,6 +255,7 @@ def build_ner_dataset(
 
     raw_samples: list[NerSample] = list(generate_synthetic_ner_corpus(seed=seed))
     if not skip_public:
+        raw_samples.extend(_load_public_indonlu_per(max_samples=max_public_id, seed=seed))
         raw_samples.extend(
             _load_public_wikiann_per(
                 max_id_samples=max_public_id,

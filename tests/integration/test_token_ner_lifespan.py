@@ -9,7 +9,11 @@ from fastapi.testclient import TestClient
 
 import ironveil.app as app_module
 from ironveil.config import Settings
-from ironveil.privacy import DefaultPrivacyEngine, TokenClassificationNerOnnxDetector
+from ironveil.privacy import (
+    DefaultPrivacyEngine,
+    NerOnnxBackend,
+    TokenClassificationNerOnnxDetector,
+)
 from ironveil.privacy.ner_token_onnx import TokenPredictionBatch
 from ironveil.upstream import FakeUpstream, UpstreamResponse
 from tests.integration.harness import (
@@ -50,23 +54,24 @@ def test_lifespan_wires_token_classification_backend_end_to_end(
                 id2label={0: "O", 1: "B-PERSON", 2: "I-PERSON", 3: "B-ADDRESS", 4: "I-ADDRESS"},
             )
 
-    init_calls: list[tuple[str, str | None, float]] = []
+    init_calls: list[tuple[NerOnnxBackend, str | None, str | None, float]] = []
 
-    def _fake_ctor(
+    def _fake_factory(
         *,
-        model_id: str,
+        backend: NerOnnxBackend = "gliner",
+        model_id: str | None = None,
         model_path: str | None = None,
         threshold: float = 0.5,
     ) -> TokenClassificationNerOnnxDetector:
-        init_calls.append((model_id, model_path, threshold))
+        init_calls.append((backend, model_id, model_path, threshold))
         return TokenClassificationNerOnnxDetector(
-            model_id=model_id,
+            model_id=model_id or "Metiutan/ironveil-mdeberta-v3-ner-v2",
             model_path=model_path,
             threshold=threshold,
             model_loader=lambda *_args: _StubRunner(),
         )
 
-    monkeypatch.setattr(app_module, "TokenClassificationNerOnnxDetector", _fake_ctor)
+    monkeypatch.setattr(app_module, "build_neural_ner_detector", _fake_factory)
 
     harness = build_test_app(
         tenant_name="Token NER Tenant",
@@ -98,7 +103,9 @@ def test_lifespan_wires_token_classification_backend_end_to_end(
             },
         )
 
-    assert init_calls == [("Metiutan/ironveil-mdeberta-v3-ner-v2", None, 0.55)]
+    assert init_calls == [
+        ("token_classification", "Metiutan/ironveil-mdeberta-v3-ner-v2", None, 0.55)
+    ]
     assert ready_resp.status_code == 200
     assert ready_resp.json()["checks"]["privacy_engine"] == "ok"
 

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from importlib import import_module
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
 
 from ironveil.privacy.ner_onnx import (
     DEFAULT_GLINER_MODEL_ID,
@@ -13,7 +14,6 @@ from ironveil.privacy.ner_onnx import (
     NeuralNerDetector,
 )
 from ironveil.privacy.ner_token_onnx import (
-    DEFAULT_TOKEN_NER_ID2LABEL,
     DEFAULT_TOKEN_NER_MODEL_ID,
     DEFAULT_TOKEN_NER_ONNX_FILE,
     TokenClassificationNerOnnxDetector,
@@ -26,6 +26,36 @@ from ironveil.privacy.primitives import (
     SpanSource,
 )
 from ironveil.privacy.secrets import SecretDetector
+
+NerOnnxBackend = Literal["gliner", "token_classification"]
+
+
+def build_neural_ner_detector(
+    *,
+    backend: NerOnnxBackend = "gliner",
+    model_id: str | None = None,
+    model_path: str | Path | None = None,
+    threshold: float = 0.5,
+    onnx_model_file: str | None = None,
+    postprocess: bool = True,
+) -> NeuralNerDetector:
+    """Instantiate the configured Layer 2 NeuralNerDetector adapter."""
+    if backend == "token_classification":
+        return TokenClassificationNerOnnxDetector(
+            model_id=model_id or DEFAULT_TOKEN_NER_MODEL_ID,
+            model_path=model_path,
+            threshold=threshold,
+            onnx_model_file=onnx_model_file,
+            postprocess=postprocess,
+        )
+    return GlinerOnnxDetector(
+        model_id=model_id or DEFAULT_GLINER_MODEL_ID,
+        model_path=model_path,
+        threshold=threshold,
+        onnx_model_file=onnx_model_file,
+        postprocess=postprocess,
+    )
+
 
 if TYPE_CHECKING:
     from ironveil.privacy.deterministic import DeterministicIndonesianDetector
@@ -63,7 +93,6 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "DEFAULT_GLINER_MODEL_ID",
     "DEFAULT_GLINER_ONNX_FILE",
-    "DEFAULT_TOKEN_NER_ID2LABEL",
     "DEFAULT_TOKEN_NER_MODEL_ID",
     "DEFAULT_TOKEN_NER_ONNX_FILE",
     "DefaultPrivacyEngine",
@@ -73,6 +102,7 @@ __all__ = [
     "GlinerOnnxDetector",
     "MaskedSpan",
     "MaskResult",
+    "NerOnnxBackend",
     "NeuralNerDetector",
     "PrivacyEngine",
     "PrivacyEngineUnavailableError",
@@ -80,6 +110,7 @@ __all__ = [
     "SecretDetector",
     "SpanSource",
     "TokenClassificationNerOnnxDetector",
+    "build_neural_ner_detector",
     "rehydrate_chat_completion",
     "rehydrate_text",
 ]

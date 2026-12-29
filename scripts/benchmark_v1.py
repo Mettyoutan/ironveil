@@ -24,9 +24,8 @@ from ironveil.eval import (
 )
 from ironveil.privacy import (
     DefaultPrivacyEngine,
-    GlinerOnnxDetector,
-    NeuralNerDetector,
-    TokenClassificationNerOnnxDetector,
+    NerOnnxBackend,
+    build_neural_ner_detector,
 )
 
 _DETECTOR_UNREADY_MESSAGE = (
@@ -42,30 +41,21 @@ class _DetectorNotReadyError(RuntimeError):
 
 def _build_layer2_engine(
     *,
-    model_id: str,
+    model_id: str | None,
     model_path: Path | None,
     threshold: float,
-    backend: str = "gliner",
+    backend: NerOnnxBackend = "gliner",
     onnx_model_file: str | None = None,
     postprocess: bool = True,
 ) -> DefaultPrivacyEngine:
-    detector: NeuralNerDetector
-    if backend == "token_classification":
-        detector = TokenClassificationNerOnnxDetector(
-            model_id=model_id,
-            model_path=model_path,
-            threshold=threshold,
-            onnx_model_file=onnx_model_file,
-            postprocess=postprocess,
-        )
-    else:
-        detector = GlinerOnnxDetector(
-            model_id=model_id,
-            model_path=model_path,
-            threshold=threshold,
-            onnx_model_file=onnx_model_file,
-            postprocess=postprocess,
-        )
+    detector = build_neural_ner_detector(
+        backend=backend,
+        model_id=model_id,
+        model_path=model_path,
+        threshold=threshold,
+        onnx_model_file=onnx_model_file,
+        postprocess=postprocess,
+    )
     if not detector.is_ready():
         raise _DetectorNotReadyError
     return DefaultPrivacyEngine(neural_detector=detector)
@@ -105,8 +95,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--model-id",
-        default=settings.ner_onnx_model_id,
-        help="HuggingFace ONNX model ID for the selected Layer 2 NER backend.",
+        default=None,
+        help=(
+            "HuggingFace ONNX model ID for the selected Layer 2 NER backend "
+            "(defaults to the backend's canonical model ID)."
+        ),
     )
     parser.add_argument(
         "--model-path",

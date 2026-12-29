@@ -298,13 +298,20 @@ def test_settings_ner_onnx_backend_defaults_and_override(monkeypatch: pytest.Mon
     from pydantic import ValidationError
 
     from ironveil.config import Settings
+    from ironveil.privacy import DEFAULT_GLINER_MODEL_ID, DEFAULT_TOKEN_NER_MODEL_ID
 
     defaults = Settings(_env_file=None)  # type: ignore[call-arg]
     assert defaults.ner_onnx_backend == "gliner"
+    assert defaults.ner_onnx_model_id == DEFAULT_GLINER_MODEL_ID
 
     monkeypatch.setenv("NER_ONNX_BACKEND", "token_classification")
     overridden = Settings(_env_file=None)  # type: ignore[call-arg]
     assert overridden.ner_onnx_backend == "token_classification"
+    assert overridden.ner_onnx_model_id == DEFAULT_TOKEN_NER_MODEL_ID
+
+    monkeypatch.setenv("NER_ONNX_MODEL_ID", "custom/ner-model")
+    explicit = Settings(_env_file=None)  # type: ignore[call-arg]
+    assert explicit.ner_onnx_model_id == "custom/ner-model"
 
     with pytest.raises(ValidationError):
         Settings(_env_file=None, ner_onnx_backend="invalid")  # type: ignore[call-arg,arg-type]
