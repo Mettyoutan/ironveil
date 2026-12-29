@@ -29,7 +29,9 @@ from ironveil.inspector import (
 from ironveil.privacy import (
     DefaultPrivacyEngine,
     GlinerOnnxDetector,
+    NeuralNerDetector,
     PrivacyEngine,
+    TokenClassificationNerOnnxDetector,
 )
 from ironveil.proxy import ProxyErrorOutcome, ProxyStreamOutcome, RequestProxy
 from ironveil.ratelimit import RedisTokenBudgetStore, TokenBudgetStore
@@ -122,12 +124,21 @@ def create_app(
         if privacy_engine is not None:
             active_privacy_engine = privacy_engine
         elif cfg.ner_onnx_enabled:
-            neural_detector = await asyncio.to_thread(
-                GlinerOnnxDetector,
-                model_id=cfg.ner_onnx_model_id,
-                model_path=cfg.ner_onnx_model_path,
-                threshold=cfg.ner_onnx_threshold,
-            )
+            neural_detector: NeuralNerDetector
+            if cfg.ner_onnx_backend == "token_classification":
+                neural_detector = await asyncio.to_thread(
+                    TokenClassificationNerOnnxDetector,
+                    model_id=cfg.ner_onnx_model_id,
+                    model_path=cfg.ner_onnx_model_path,
+                    threshold=cfg.ner_onnx_threshold,
+                )
+            else:
+                neural_detector = await asyncio.to_thread(
+                    GlinerOnnxDetector,
+                    model_id=cfg.ner_onnx_model_id,
+                    model_path=cfg.ner_onnx_model_path,
+                    threshold=cfg.ner_onnx_threshold,
+                )
             created_privacy_engine = DefaultPrivacyEngine(neural_detector=neural_detector)
             active_privacy_engine = created_privacy_engine
         else:

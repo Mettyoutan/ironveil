@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -34,6 +35,7 @@ class Settings(BaseSettings):
     budget_timeout_seconds: float = Field(default=2.0, gt=0.0)
 
     ner_onnx_enabled: bool = False
+    ner_onnx_backend: Literal["gliner", "token_classification"] = "gliner"
     ner_onnx_model_id: str = "onnx-community/gliner_multi-v2.1"
     ner_onnx_model_path: str | None = None
     ner_onnx_threshold: float = Field(default=0.5, ge=0.0, le=1.0)

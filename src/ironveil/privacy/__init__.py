@@ -12,6 +12,12 @@ from ironveil.privacy.ner_onnx import (
     GlinerOnnxDetector,
     NeuralNerDetector,
 )
+from ironveil.privacy.ner_token_onnx import (
+    DEFAULT_TOKEN_NER_ID2LABEL,
+    DEFAULT_TOKEN_NER_MODEL_ID,
+    DEFAULT_TOKEN_NER_ONNX_FILE,
+    TokenClassificationNerOnnxDetector,
+)
 from ironveil.privacy.primitives import (
     DetectedSpan,
     MaskedSpan,
@@ -57,6 +63,9 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "DEFAULT_GLINER_MODEL_ID",
     "DEFAULT_GLINER_ONNX_FILE",
+    "DEFAULT_TOKEN_NER_ID2LABEL",
+    "DEFAULT_TOKEN_NER_MODEL_ID",
+    "DEFAULT_TOKEN_NER_ONNX_FILE",
     "DefaultPrivacyEngine",
     "DetectedSpan",
     "DeterministicIndonesianDetector",
@@ -70,6 +79,7 @@ __all__ = [
     "SecretBlockedError",
     "SecretDetector",
     "SpanSource",
+    "TokenClassificationNerOnnxDetector",
     "rehydrate_chat_completion",
     "rehydrate_text",
 ]
