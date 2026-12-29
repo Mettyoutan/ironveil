@@ -22,28 +22,34 @@ from ironveil.eval import (
     run_threshold_sweep,
     sweep_result_to_dict,
 )
-from ironveil.privacy import DefaultPrivacyEngine, GlinerOnnxDetector
+from ironveil.privacy import (
+    DefaultPrivacyEngine,
+    NerOnnxBackend,
+    build_neural_ner_detector,
+)
 
 _DETECTOR_UNREADY_MESSAGE = (
-    "Error: GlinerOnnxDetector failed to initialize. "
+    "Error: Layer 2 ONNX NER detector failed to initialize. "
     "Install optional NER dependencies (`uv sync --extra ner`) and verify "
-    "model access (--model-id / --model-path)."
+    "model access (--backend / --model-id / --model-path)."
 )
 
 
 class _DetectorNotReadyError(RuntimeError):
-    """Raised when GlinerOnnxDetector fails to initialize."""
+    """Raised when a Layer 2 ONNX NER detector fails to initialize."""
 
 
 def _build_layer2_engine(
     *,
-    model_id: str,
+    model_id: str | None,
     model_path: Path | None,
     threshold: float,
+    backend: NerOnnxBackend = "gliner",
     onnx_model_file: str | None = None,
     postprocess: bool = True,
 ) -> DefaultPrivacyEngine:
-    detector = GlinerOnnxDetector(
+    detector = build_neural_ner_detector(
+        backend=backend,
         model_id=model_id,
         model_path=model_path,
         threshold=threshold,
@@ -79,9 +85,21 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--backend",
+        choices=("gliner", "token_classification"),
+        default=settings.ner_onnx_backend,
+        help=(
+            "Layer 2 Neural NER adapter backend: gliner (default) or token_classification "
+            "(BIO mDeBERTa-v3/IndoBERT ONNX)."
+        ),
+    )
+    parser.add_argument(
         "--model-id",
-        default=settings.ner_onnx_model_id,
-        help="HuggingFace ONNX model ID for GlinerOnnxDetector.",
+        default=None,
+        help=(
+            "HuggingFace ONNX model ID for the selected Layer 2 NER backend "
+            "(defaults to the backend's canonical model ID)."
+        ),
     )
     parser.add_argument(
         "--model-path",
@@ -193,6 +211,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     model_id=args.model_id,
                     model_path=args.model_path,
                     threshold=threshold,
+                    backend=args.backend,
                     onnx_model_file=args.onnx_model_file,
                     postprocess=args.postprocess,
                 ),
@@ -207,6 +226,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload: dict[str, object] = {
             **_build_base_payload(args.dataset, len(samples)),
             "mode": "layer1+layer2",
+            "backend": args.backend,
             "postprocess": args.postprocess,
             "thresholds": thresholds,
             "sweep": [sweep_result_to_dict(item) for item in sweep_results],
@@ -235,6 +255,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 model_id=args.model_id,
                 model_path=args.model_path,
                 threshold=args.threshold,
+                backend=args.backend,
                 onnx_model_file=args.onnx_model_file,
                 postprocess=args.postprocess,
             )
@@ -249,6 +270,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "reports": [report_to_dict(report) for report in reports],
     }
     if mode in ("layer1+layer2", "both"):
+        single_payload["backend"] = args.backend
         single_payload["postprocess"] = args.postprocess
         if args.onnx_model_file is not None:
             single_payload["onnx_model_file"] = args.onnx_model_file

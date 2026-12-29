@@ -40,3 +40,41 @@ uv run --extra ner python scripts/benchmark_prompt_injection.py \
   --model-id Metiutan/ironveil-mdeberta-v3-prompt-injection-v2 \
   --thresholds "0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,0.95"
 ```
+
+---
+
+## Track B.2 — Multilingual `mDeBERTa-v3-base` Layer 2 BIO NER (`PERSON` & `ADDRESS`)
+
+Triggered by Track B.1 (`benchmarks/layer2_ner_int8_benchmark.md`) after dynamic INT8 GLiNER suffered severe Personal Data recall collapse.
+
+### Modules
+- `training/ner/schema.py` — 5-label BIO schema (`O`, `B-PERSON`, `I-PERSON`, `B-ADDRESS`, `I-ADDRESS`), SentencePiece-aware character-to-token alignment, and entity-level precision/recall/F1 metrics.
+- `training/ner/synthetic_corpus.py` — Deterministic synthetic Indonesian, English, and code-switched corpus covering `PERSON`, `ADDRESS`, mixed Layer 1 + Layer 2 texts (with synthetic NIK/NPWP/phone labeled `O`), and matched `hard_negative` examples.
+- `training/ner/build_dataset.py` — Hybrid NER dataset builder combining the synthetic corpus with WikiANN `id`/`en` `PER`-only spans (leaving non-address `LOC`/`ORG` as `O`), enforcing the shared zero-leakage gate against all frozen `benchmarks/datasets/*.jsonl` files (v1, v2 synthetic, v2 unseen holdout) before writing `train.jsonl`, `val.jsonl`, and `manifest.json`.
+- `training/ner/train.py` — Reproducible `microsoft/mdeberta-v3-base` (`AutoModelForTokenClassification`) fine-tuning script (supports `--base-model indobenchmark/indobert-base-p1` fallback if RAM/latency exceeds target).
+- `training/ner/export_and_publish.py` — Exports the best checkpoint to ONNX INT8 (`onnx/model.onnx`, opset 14, linear-weight dynamic `QUInt8`), runs PyTorch-vs-ONNX token-prediction parity checks, validates the fail-closed BIO `id2label` contract, generates `README.md`, and optionally publishes to Hugging Face Hub.
+- `training/ner/colab_t4_train.ipynb` — Ready-to-run Google Colab T4 notebook chaining steps 1–6 end to end.
+
+### Local Offline Dry-Run (No GPU or Training Dependencies Required)
+
+```bash
+uv run python -m training.ner.build_dataset \
+  --output-dir training/data/ner_smoke \
+  --skip-public
+```
+
+### Local CPU Verification After Colab T4 Publish
+
+```bash
+uv run --extra ner python scripts/benchmark_v1.py \
+  --dataset benchmarks/datasets/v2_indonesian_synthetic.jsonl \
+  --mode both --backend token_classification \
+  --model-id Metiutan/ironveil-mdeberta-v3-ner-v2 \
+  --threshold 0.50 --postprocess --warmup 2
+
+uv run --extra ner python scripts/benchmark_v1.py \
+  --dataset benchmarks/datasets/v2_indonesian_holdout.jsonl \
+  --mode both --backend token_classification \
+  --model-id Metiutan/ironveil-mdeberta-v3-ner-v2 \
+  --threshold 0.50 --postprocess --warmup 2
+```

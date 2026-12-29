@@ -112,7 +112,7 @@ def test_benchmark_cli_both_mode_and_unready_detector(
     def _fake_ready_detector(**_kwargs: object) -> FakeNeuralNerDetector:
         return FakeNeuralNerDetector(entities={"Budi Santoso": "PERSON"}, ready=True)
 
-    monkeypatch.setattr(benchmark_v1, "GlinerOnnxDetector", _fake_ready_detector)
+    monkeypatch.setattr(benchmark_v1, "build_neural_ner_detector", _fake_ready_detector)
     exit_code = benchmark_v1.main(
         [
             "--mode",
@@ -133,7 +133,7 @@ def test_benchmark_cli_both_mode_and_unready_detector(
     def _fake_unready_detector(**_kwargs: object) -> FakeNeuralNerDetector:
         return FakeNeuralNerDetector(ready=False)
 
-    monkeypatch.setattr(benchmark_v1, "GlinerOnnxDetector", _fake_unready_detector)
+    monkeypatch.setattr(benchmark_v1, "build_neural_ner_detector", _fake_unready_detector)
     assert (
         benchmark_v1.main(
             [
@@ -350,7 +350,7 @@ def test_benchmark_cli_threshold_sweep_writes_markdown_and_json(
         seen_thresholds.append(threshold)
         return _threshold_sensitive_detector(threshold)
 
-    monkeypatch.setattr(benchmark_v1, "GlinerOnnxDetector", _fake_detector)
+    monkeypatch.setattr(benchmark_v1, "build_neural_ner_detector", _fake_detector)
 
     json_out = tmp_path / "sweep.json"
     md_out = tmp_path / "sweep.md"
@@ -402,7 +402,7 @@ def test_benchmark_cli_threshold_sweep_unready_detector_returns_nonzero(
     def _fake_unready_detector(**_kwargs: object) -> FakeNeuralNerDetector:
         return FakeNeuralNerDetector(ready=False)
 
-    monkeypatch.setattr(benchmark_v1, "GlinerOnnxDetector", _fake_unready_detector)
+    monkeypatch.setattr(benchmark_v1, "build_neural_ner_detector", _fake_unready_detector)
 
     json_out = tmp_path / "should_not_exist.json"
     exit_code = benchmark_v1.main(
@@ -444,7 +444,7 @@ def test_benchmark_cli_postprocess_flag_forwards_to_detector(
         seen_postprocess.append(kwargs.get("postprocess"))
         return FakeNeuralNerDetector(entities={"Budi Santoso": "PERSON"}, ready=True)
 
-    monkeypatch.setattr(benchmark_v1, "GlinerOnnxDetector", _fake_detector)
+    monkeypatch.setattr(benchmark_v1, "build_neural_ner_detector", _fake_detector)
 
     json_out = tmp_path / "single.json"
     exit_code = benchmark_v1.main(
@@ -498,7 +498,7 @@ def test_benchmark_cli_onnx_model_file_flag_forwards_to_detector(
         seen_files.append(kwargs.get("onnx_model_file"))
         return FakeNeuralNerDetector(entities={"Budi Santoso": "PERSON"}, ready=True)
 
-    monkeypatch.setattr(benchmark_v1, "GlinerOnnxDetector", _fake_detector)
+    monkeypatch.setattr(benchmark_v1, "build_neural_ner_detector", _fake_detector)
 
     json_out = tmp_path / "int8_single.json"
     exit_code = benchmark_v1.main(

@@ -156,7 +156,7 @@ def test_lifespan_teardown_closes_owned_privacy_engine(
 ) -> None:
     monkeypatch.setattr(
         app_module,
-        "GlinerOnnxDetector",
+        "build_neural_ner_detector",
         lambda **_kwargs: FakeNeuralNerDetector(entities={"Budi Santoso": "PERSON"}),
     )
 

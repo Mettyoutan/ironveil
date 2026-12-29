@@ -28,8 +28,8 @@ from ironveil.inspector import (
 )
 from ironveil.privacy import (
     DefaultPrivacyEngine,
-    GlinerOnnxDetector,
     PrivacyEngine,
+    build_neural_ner_detector,
 )
 from ironveil.proxy import ProxyErrorOutcome, ProxyStreamOutcome, RequestProxy
 from ironveil.ratelimit import RedisTokenBudgetStore, TokenBudgetStore
@@ -146,7 +146,8 @@ def create_app(
             active_privacy_engine = privacy_engine
         elif cfg.ner_onnx_enabled:
             neural_detector = await asyncio.to_thread(
-                GlinerOnnxDetector,
+                build_neural_ner_detector,
+                backend=cfg.ner_onnx_backend,
                 model_id=cfg.ner_onnx_model_id,
                 model_path=cfg.ner_onnx_model_path,
                 threshold=cfg.ner_onnx_threshold,
