@@ -40,9 +40,9 @@ class Settings(BaseSettings):
     inspector_enabled: bool = False
 
     prompt_injection_enabled: bool = False
-    prompt_injection_model_id: str = "protectai/deberta-v3-base-prompt-injection-v2"
+    prompt_injection_model_id: str = "Metiutan/ironveil-mdeberta-v3-prompt-injection-v2"
     prompt_injection_model_path: str | None = None
-    prompt_injection_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    prompt_injection_threshold: float = Field(default=0.05, ge=0.0, le=1.0)
     prompt_injection_timeout_seconds: float = Field(default=2.0, gt=0.0)
 
 

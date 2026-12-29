@@ -48,6 +48,27 @@ def _configure_logging(level: str) -> None:
     )
 
 
+def _warn_disabled_production_protections(cfg: Settings) -> None:
+    if cfg.app_env.strip().lower() != "production":
+        return
+
+    disabled: list[str] = []
+    if not cfg.ner_onnx_enabled:
+        disabled.append("ner_onnx")
+    if not cfg.prompt_injection_enabled:
+        disabled.append("prompt_injection")
+
+    if disabled:
+        logger.warning(
+            "production_neural_protections_disabled app_env=%s disabled=%s "
+            "ner_onnx_enabled=%s prompt_injection_enabled=%s",
+            cfg.app_env,
+            ",".join(disabled),
+            cfg.ner_onnx_enabled,
+            cfg.prompt_injection_enabled,
+        )
+
+
 def _privacy_headers(
     entities_masked: int = 0,
     secrets_redacted: int = 0,
@@ -114,6 +135,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(instance: FastAPI) -> AsyncIterator[None]:
+        _warn_disabled_production_protections(cfg)
+
         pg_pool: asyncpg.Pool | None = None
         redis_client: redis.Redis | None = None
         created_upstream: UpstreamClient | None = None

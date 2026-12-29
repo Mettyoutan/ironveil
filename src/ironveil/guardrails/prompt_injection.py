@@ -14,7 +14,8 @@ from typing import Any, Protocol
 
 logger = logging.getLogger("ironveil.guardrails.prompt_injection")
 
-DEFAULT_PROMPT_INJECTION_MODEL_ID = "protectai/deberta-v3-base-prompt-injection-v2"
+DEFAULT_PROMPT_INJECTION_MODEL_ID = "Metiutan/ironveil-mdeberta-v3-prompt-injection-v2"
+DEFAULT_PROMPT_INJECTION_THRESHOLD = 0.05
 DEFAULT_PROMPT_INJECTION_ONNX_FILE = "onnx/model.onnx"
 _DEFAULT_MAX_LENGTH = 512
 
@@ -235,7 +236,7 @@ class OnnxPromptInjectionDetector:
         *,
         model_id: str = DEFAULT_PROMPT_INJECTION_MODEL_ID,
         model_path: str | Path | None = None,
-        threshold: float = 0.5,
+        threshold: float = DEFAULT_PROMPT_INJECTION_THRESHOLD,
         onnx_model_file: str | None = None,
         model_loader: PromptInjectionModelLoader | None = None,
     ) -> None:

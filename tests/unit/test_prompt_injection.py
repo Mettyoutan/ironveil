@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from ironveil.config import Settings
 from ironveil.guardrails import (
     DEFAULT_PROMPT_INJECTION_MODEL_ID,
+    DEFAULT_PROMPT_INJECTION_THRESHOLD,
     FakePromptInjectionDetector,
     OnnxPromptInjectionDetector,
     PromptInjectionDetector,
@@ -50,10 +51,13 @@ def test_settings_prompt_injection_defaults_and_env_overrides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     defaults = Settings(_env_file=None)  # type: ignore[call-arg]
+    assert defaults.ner_onnx_enabled is False
     assert defaults.prompt_injection_enabled is False
+    assert DEFAULT_PROMPT_INJECTION_MODEL_ID == "Metiutan/ironveil-mdeberta-v3-prompt-injection-v2"
+    assert DEFAULT_PROMPT_INJECTION_THRESHOLD == 0.05
     assert defaults.prompt_injection_model_id == DEFAULT_PROMPT_INJECTION_MODEL_ID
     assert defaults.prompt_injection_model_path is None
-    assert defaults.prompt_injection_threshold == 0.5
+    assert defaults.prompt_injection_threshold == DEFAULT_PROMPT_INJECTION_THRESHOLD
     assert defaults.prompt_injection_timeout_seconds == 2.0
 
     monkeypatch.setenv("PROMPT_INJECTION_ENABLED", "true")
@@ -132,14 +136,14 @@ def test_onnx_prompt_injection_detector_scores_softmax_and_enforces_threshold() 
         return fake_runner
 
     detector: PromptInjectionDetector = OnnxPromptInjectionDetector(
-        model_id="protectai/deberta-v3-base-prompt-injection-v2",
+        model_id=DEFAULT_PROMPT_INJECTION_MODEL_ID,
         threshold=0.5,
         model_loader=fake_loader,
     )
 
     assert detector.is_ready() is True
     assert loader_calls == [
-        ("protectai/deberta-v3-base-prompt-injection-v2", "onnx/model.onnx", False)
+        ("Metiutan/ironveil-mdeberta-v3-prompt-injection-v2", "onnx/model.onnx", False)
     ]
 
     exact = detector.detect("exact boundary")
@@ -156,6 +160,31 @@ def test_onnx_prompt_injection_detector_scores_softmax_and_enforces_threshold() 
 
     empty = detector.detect("")
     assert empty == PromptInjectionResult(is_injection=False, score=0.0)
+
+
+def test_onnx_prompt_injection_detector_uses_calibrated_v2_defaults() -> None:
+    # Logits [1.2, -1.2] -> softmax INJECTION prob ~ 0.0832 (>= 0.05 default -> blocked)
+    # Logits [2.5, -2.5] -> softmax INJECTION prob ~ 0.0067 (< 0.05 default -> allowed)
+    fake_runner = _FakeRunner(
+        logits_by_text={
+            "borderline attack": (1.2, -1.2),
+            "clean prompt": (2.5, -2.5),
+        }
+    )
+    loader_calls: list[tuple[str, str, bool]] = []
+
+    def fake_loader(source: str, onnx_file: str, local_only: bool) -> _FakeRunner:
+        loader_calls.append((source, onnx_file, local_only))
+        return fake_runner
+
+    detector = OnnxPromptInjectionDetector(model_loader=fake_loader)
+
+    assert detector.is_ready() is True
+    assert loader_calls == [
+        ("Metiutan/ironveil-mdeberta-v3-prompt-injection-v2", "onnx/model.onnx", False)
+    ]
+    assert detector.detect("borderline attack").is_injection is True
+    assert detector.detect("clean prompt").is_injection is False
 
 
 def test_onnx_prompt_injection_detector_supports_single_logit_sigmoid_and_local_path(

@@ -1,6 +1,8 @@
-# Prompt Injection Guardrail Threshold Calibration (ID + EN Dataset)
+# Prompt Injection Guardrail Threshold Calibration (V1 Baseline — ID + EN Dataset)
 
-Empirical calibration of the default **Prompt Injection** **Guardrail** threshold (`PROMPT_INJECTION_THRESHOLD`) for **IronVeil** using `protectai/deberta-v3-base-prompt-injection-v2` (`onnxruntime 1.32.0`, `CPUExecutionProvider`) executed locally via `scripts/benchmark_prompt_injection.py` against `benchmarks/datasets/prompt_injection_id_en.jsonl` (180 synthetic samples: 120 attacks + 60 benign hard-negatives, zero real **Personal Data** or **Secrets**).
+> **Superseded for V2 default (`#40`):** IronVeil's default **Prompt Injection** model is now `Metiutan/ironveil-mdeberta-v3-prompt-injection-v2` with calibrated default `PROMPT_INJECTION_THRESHOLD=0.05`. See [`benchmarks/prompt_injection_track_a2_eval.md`](prompt_injection_track_a2_eval.md) for the active V2 empirical calibration on the same frozen 180-sample ID+EN dataset.
+
+Empirical calibration of the V1 **Prompt Injection** **Guardrail** threshold (`PROMPT_INJECTION_THRESHOLD`) for **IronVeil** using `protectai/deberta-v3-base-prompt-injection-v2` (`onnxruntime 1.32.0`, `CPUExecutionProvider`) executed locally via `scripts/benchmark_prompt_injection.py` against `benchmarks/datasets/prompt_injection_id_en.jsonl` (180 synthetic samples: 120 attacks + 60 benign hard-negatives, zero real **Personal Data** or **Secrets**).
 
 ## Calibration Decision
 
