@@ -206,6 +206,59 @@ def test_token_ner_detector_filters_low_confidence_spans() -> None:
     assert detector.detect(text) == []
 
 
+def test_token_ner_detector_drops_mid_word_subword_fragments_but_keeps_punctuation_boundaries() -> (
+    None
+):
+    text = (
+        "Teller cabang Karawang di Bandara Soetomo/Sardjito (Budi Santoso) "
+        "dan pasien RSUP Dr. Suparman di Jl.Sudirman."
+    )
+    t_start = text.index("Teller")
+    kara_start = text.index("Karawang")
+    bandar_start = text.index("Bandara")
+    tomo_start = text.index("tomo")
+    jito_start = text.index("jito")
+    budi_start = text.index("Budi Santoso")
+    supar_start = text.index("Suparman")
+    jl_start = text.index("Jl.")
+
+    batch = TokenPredictionBatch(
+        offsets=(
+            (t_start, t_start + 1),  # "T" from Teller (ends mid-word)
+            (kara_start, kara_start + 4),  # "Kara" from Karawang (ends mid-word)
+            (bandar_start, bandar_start + 6),  # "Bandar" from Bandara (ends mid-word)
+            (tomo_start, tomo_start + 4),  # "tomo" from Soetomo (starts mid-word)
+            (jito_start, jito_start + 4),  # "jito" from Sardjito (starts mid-word)
+            (budi_start, budi_start + len("Budi Santoso")),  # "(Budi Santoso)" -> valid
+            (supar_start, supar_start + 5),  # "Supar" from Suparman (ends mid-word)
+            (jl_start, jl_start + 3),  # "Jl." before "Sudirman" -> punctuation edge, valid
+        ),
+        logits=(
+            _logits_for(1),
+            _logits_for(1),
+            _logits_for(1),
+            _logits_for(1),
+            _logits_for(1),
+            _logits_for(1),
+            _logits_for(1),
+            _logits_for(3),
+        ),
+        id2label={0: "O", 1: "B-PERSON", 2: "I-PERSON", 3: "B-ADDRESS", 4: "I-ADDRESS"},
+    )
+
+    detector = TokenClassificationNerOnnxDetector(
+        threshold=0.5,
+        postprocess=False,
+        model_loader=lambda *_args: _FakeTokenRunner(batch=batch),
+    )
+
+    spans = detector.detect(text)
+    assert [(s.entity_type, s.text) for s in spans] == [
+        ("PERSON", "Budi Santoso"),
+        ("ADDRESS", "Jl."),
+    ]
+
+
 def test_token_ner_detector_fails_closed_on_load_error_and_runtime_error() -> None:
     def failing_loader(*_args: object) -> _FakeTokenRunner:
         raise FileNotFoundError("missing onnx/model.onnx")

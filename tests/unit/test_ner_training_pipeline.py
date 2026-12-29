@@ -21,6 +21,7 @@ from training.ner.schema import (
     align_char_spans_to_bio_labels,
     compute_bio_entity_metrics,
 )
+from training.ner.synthetic_corpus import generate_synthetic_ner_corpus
 from training.prompt_injection.leakage import DEFAULT_BENCHMARK_DIR
 
 
@@ -188,3 +189,45 @@ def test_validate_exported_ner_artifact_dir_rejects_missing_fast_tokenizer(tmp_p
 
     with pytest.raises(FileNotFoundError, match=r"tokenizer\.json"):
         validate_exported_ner_artifact_dir(tmp_path)
+
+
+def test_synthetic_ner_corpus_covers_lowercase_address_affixes_and_eponymous_hard_negatives() -> (
+    None
+):
+    import re
+
+    samples = generate_synthetic_ner_corpus(seed=42)
+
+    # 1. Lowercase augmentation (~20-25%) across PERSON, ADDRESS, and mixed categories
+    for category in ("person", "address", "mixed"):
+        cat_samples = [s for s in samples if s.category == category]
+        lower_count = sum(1 for s in cat_samples if s.text == s.text.lower())
+        ratio = lower_count / len(cat_samples)
+        assert 0.18 <= ratio <= 0.30, f"{category} lowercase ratio {ratio:.3f} outside [0.18, 0.30]"
+
+    # 2. Address prefixes & trailing Indonesian city + 5-digit postal code inside ADDRESS spans
+    address_spans = [
+        span.text
+        for s in samples
+        if s.language != "en"
+        for span in s.spans
+        if span.entity_type == "ADDRESS"
+    ]
+    lower_addr_spans = [a.lower() for a in address_spans]
+    for prefix in ("apartemen ", "apt. ", "perum ", "perumahan ", "cluster ", "gang "):
+        assert any(a.startswith(prefix) for a in lower_addr_spans), (
+            f"Missing ADDRESS span starting with {prefix!r}"
+        )
+
+    postal_ratio = sum(1 for a in address_spans if re.search(r"\b\d{5}$", a)) / len(address_spans)
+    assert postal_ratio >= 0.45, f"Postal suffix ratio {postal_ratio:.3f} < 0.45"
+
+    # 3. Eponymous institution hard negatives (RSUP Dr., RSUD Dr., Bandara Internasional, etc.)
+    hard_negatives = [s for s in samples if s.category == "hard_negative"]
+    assert all(len(s.spans) == 0 for s in hard_negatives)
+    hn_texts = [s.text.lower() for s in hard_negatives]
+    for marker in ("rsup dr.", "rsud dr.", "bandara internasional", "universitas "):
+        matches = sum(1 for t in hn_texts if marker in t)
+        assert matches >= 5, (
+            f"Expected >= 5 hard-negative samples containing {marker!r}, got {matches}"
+        )

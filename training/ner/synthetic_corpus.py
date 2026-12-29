@@ -404,24 +404,36 @@ def _make_address(rng: random.Random, *, english: bool = False) -> str:
     rt = f"{rng.randint(1, 15):03d}"
     rw = f"{rng.randint(1, 12):03d}"
     blok = f"{rng.choice('ABCDEFGH')}{rng.randint(1, 25)}"
-    style = rng.randint(0, 6)
+    floor = rng.randint(2, 28)
+    unit = f"{floor:02d}{rng.choice('ABCD')}"
+    tower = rng.choice("ABC")
+    style = rng.randint(0, 11)
 
     if style == 0:
-        return f"Jl. {street} No. {num}, {city}"
+        return f"Jl. {street} No. {num}, {city} {postal}"
     if style == 1:
         return f"Jalan {street} No. {num}, RT {rt}/RW {rw}, {kel}, {kec}, {city} {postal}"
     if style == 2:
-        return f"Komp. {comp} Blok {blok} No. {num}, {kec}, {city}"
+        return f"Komp. {comp} Blok {blok} No. {num}, {kec}, {city} {postal}"
     if style == 3:
         return f"Perum. {comp} Blok {blok}/{rng.randint(1, 18)}, {kel}, {city} {postal}"
     if style == 4:
-        return f"Gg. {street} No. {num}A, RT {rt}/RW {rw}, {city}"
+        return f"Perum {comp} Blok {blok} No. {num}, {kec}, {city} {postal}"
     if style == 5:
-        floor = rng.randint(2, 28)
-        unit = f"{floor:02d}{rng.choice('ABCD')}"
-        tower = rng.choice("ABC")
-        return f"Apartemen {comp} Tower {tower} Lt. {floor} Unit {unit}, Jl. {street}, {city}"
-    return f"Ruko {comp} Kav. {num}, Jl. {street}, {city} {postal}"
+        return f"Perumahan {comp} Blok {blok} No. {num}, {kel}, {city} {postal}"
+    if style == 6:
+        return f"Cluster {comp} Blok {blok} No. {num}, {kec}, {city} {postal}"
+    if style == 7:
+        return f"Gang {street} No. {num}A, RT {rt}/RW {rw}, {kel}, {city} {postal}"
+    if style == 8:
+        return f"Gg. {street} No. {num}, RT {rt}/RW {rw}, {city}"
+    if style == 9:
+        return (
+            f"Apartemen {comp} Tower {tower} Lt. {floor} Unit {unit}, Jl. {street}, {city} {postal}"
+        )
+    if style == 10:
+        return f"Apt. {comp} Tower {tower} Unit {unit}, {kec}, {city} {postal}"
+    return f"Ruko {comp} Kav. {num}, Jl. {street}, {city}"
 
 
 def _render_with_spans(
@@ -460,6 +472,9 @@ def generate_synthetic_ner_corpus(
         language: NerLanguage,
         category: NerCategory,
     ) -> None:
+        lowercase_prob = 0.23 if category in ("person", "address", "mixed") else 0.15
+        if rng.random() < lowercase_prob:
+            parts = [(chunk.lower(), entity_type) for chunk, entity_type in parts]
         text, raw_spans = _render_with_spans(parts)
         if text in seen_texts:
             return
@@ -781,7 +796,8 @@ def generate_synthetic_ner_corpus(
         city = rng.choice(cities)
         topic = rng.choice(topics)
         ticket = rng.randint(1000, 9999)
-        variant = attempts % 5
+        eponym_name = _make_person(rng)
+        variant = attempts % 9
         if variant == 0:
             text = (
                 f"Tim {role} di {org} cabang {city} sedang menyelesaikan {topic} "
@@ -803,10 +819,37 @@ def generate_synthetic_ner_corpus(
                 f"Please review ticket #{ticket} regarding {topic} for our {city} branch at {org}."
             )
             lang = "mixed"
-        else:
+        elif variant == 4:
             text = (
                 f"Laporan harian {role} cabang {city} menunjukkan status sistem "
                 "normal tanpa insiden."
+            )
+            lang = "id"
+        elif variant == 5:
+            text = (
+                f"Instalasi gawat darurat RSUP Dr. {eponym_name} di {city} "
+                f"membuka layanan rujukan 24 jam."
+            )
+            lang = "id"
+        elif variant == 6:
+            text = (
+                f"Tim farmasi RSUD Dr. {eponym_name} melaporkan ketersediaan stok obat "
+                f"untuk wilayah {city}."
+            )
+            lang = "id"
+        elif variant == 7:
+            text = (
+                f"Jadwal penerbangan kargo dari Bandara Internasional {eponym_name} "
+                f"menuju {city} berjalan tepat waktu."
+            )
+            lang = "id"
+        else:
+            landmark_prefix = rng.choice(
+                ("Universitas", "Stadion Utama", "Taman Budaya", "Pelabuhan")
+            )
+            text = (
+                f"Kegiatan seminar nasional di {landmark_prefix} {eponym_name} {city} "
+                f"membahas {topic}."
             )
             lang = "id"
         before = len(samples)

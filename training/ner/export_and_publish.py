@@ -1,7 +1,7 @@
 """Export fine-tuned BIO NER checkpoint to ONNX INT8 and publish to Hugging Face Hub.
 
 Produces the exact repository layout expected by IronVeil's TokenClassificationNerOnnxDetector:
-  - onnx/model.onnx          (opset 14 linear-weight dynamic QUInt8 quantization)
+  - onnx/model.onnx          (opset 14 dynamic QUInt8 quantization)
   - config.json              (verified BIO id2label for O, PERSON, ADDRESS)
   - tokenizer files          (tokenizer.json / tokenizer_config.json / spm.model)
   - README.md                (model card with provenance & IronVeil configuration)
@@ -94,7 +94,7 @@ tags:
 Multilingual (Indonesian, English, and ID–EN code-switched) BIO token-classification NER model
 for `PERSON` and `ADDRESS` **Personal Data**, fine-tuned from `{base_model}` for
 [IronVeil](https://github.com/Mettyoutan/ironveil) and exported to ONNX INT8
-(`onnx/model.onnx`, opset 14, linear-weight dynamic `QUInt8`).
+(`onnx/model.onnx`, opset 14, dynamic `QUInt8`).
 
 ## Artifact Layout
 
@@ -181,7 +181,6 @@ def export_ner_checkpoint_to_onnx_int8(
         ort_quant.quantize_dynamic(
             model_input=str(fp32_path),
             model_output=str(final_onnx),
-            op_types_to_quantize=["MatMul", "Gemm"],
             weight_type=ort_quant.QuantType.QUInt8,
         )
 

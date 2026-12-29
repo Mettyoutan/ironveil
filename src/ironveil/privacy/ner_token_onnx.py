@@ -141,6 +141,13 @@ def _trim_span_bounds(text: str, start: int, end: int) -> tuple[int, int] | None
     return clamped_start, clamped_end
 
 
+def _has_word_boundaries(text: str, start: int, end: int) -> bool:
+    """Return True when span bounds do not split an alphanumeric word."""
+    if start > 0 and text[start].isalnum() and text[start - 1].isalnum():
+        return False
+    return not (end < len(text) and text[end - 1].isalnum() and text[end].isalnum())
+
+
 def _decode_bio_spans(
     text: str,
     batch: TokenPredictionBatch,
@@ -171,16 +178,17 @@ def _decode_bio_spans(
             trimmed = _trim_span_bounds(text, cur_start, cur_end)
             if trimmed is not None:
                 s_start, s_end = trimmed
-                spans.append(
-                    DetectedSpan(
-                        entity_type=cur_entity,
-                        start=s_start,
-                        end=s_end,
-                        score=mean_score,
-                        text=text[s_start:s_end],
-                        source="neural_ner",
+                if _has_word_boundaries(text, s_start, s_end):
+                    spans.append(
+                        DetectedSpan(
+                            entity_type=cur_entity,
+                            start=s_start,
+                            end=s_end,
+                            score=mean_score,
+                            text=text[s_start:s_end],
+                            source="neural_ner",
+                        )
                     )
-                )
         cur_entity = None
         cur_scores = []
 
