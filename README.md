@@ -7,8 +7,8 @@ Point any OpenAI SDK application at IronVeil with a **Tenant** **Virtual Key**. 
 ## Core Capabilities
 
 - **Two-Layer Personal Data Masking & Rehydration:** Layer 1 detects structured Indonesian and financial entities deterministically (NIK Kemendagri with province/date validation, NPWP, Indonesian phone numbers, Luhn-validated payment cards, and Presidio context recognizers). Layer 2 runs a local multilingual `mDeBERTa-v3-base` ONNX INT8 BIO token-classification model (`PERSON` and `ADDRESS`) in parallel with deterministic precedence (`Secret > Deterministic > Neural NER`). Detected values are replaced with per-**Request** **Placeholders** (`<IV_NIK_1>`, `<IV_PERSON_1>`) and restored via a zero-I/O sliding-window SSE `StreamRehydrator` for streaming and non-streaming responses.
-- **Irreversible Secret Redaction (Ingress & Egress):** Detects high-entropy and structured **Secrets** (such as external provider keys, Bearer tokens, JWTs, PEM private keys, and database connection strings) and replaces them with `<REDACTED_SECRET_N>`. **Secrets** never enter the **Ephemeral Vault** and are never restored. **Tenants** with `strict_block_secrets = true` reject ingress **Secrets** outright with `HTTP 400` (`secret_blocked`).
-- **Multilingual Prompt Injection Guardrail:** Scores non-`system` messages with a local fine-tuned Indonesian + English `mDeBERTa-v3-base` ONNX INT8 classifier before **Masking**, rejecting attacks with `HTTP 400` (`prompt_injection_blocked`).
+- **Irreversible Secret Redaction (Ingress & Egress):** Detects high-entropy and structured **Secrets** (such as external provider **Secrets**, Bearer tokens, JWTs, PEM private keys, and database connection strings) and replaces them with `<REDACTED_SECRET_N>`. **Secrets** never enter the **Ephemeral Vault** and are never rehydrated. **Tenants** with `strict_block_secrets = true` reject ingress **Secrets** outright with `HTTP 400` (`secret_blocked`).
+- **Multilingual Prompt Injection Guardrail:** Scores non-`system` messages with a local fine-tuned Indonesian + English `mDeBERTa-v3-base` ONNX INT8 classifier before **Masking**, rejecting detected **Prompt Injection** payloads with `HTTP 400` (`prompt_injection_blocked`).
 - **Per-Tenant Token Budget Governance:** Enforces monthly UTC **Token Budgets** per **Tenant** in Redis (`iv:budget:{tenant_id}:{YYYY-MM}`), returning `HTTP 429` (`token_budget_exceeded`) with `Retry-After` on exhaustion while failing open on Redis budget-store errors so availability stays separate from security boundaries.
 - **Fail-Closed Security & Append-Only Audit Records:** Authentication, **Prompt Injection**, privacy inspection, and **Ephemeral Vault** failures reject the **Request** with `HTTP 503` instead of forwarding raw text. Every terminal outcome writes an immutable, **Personal Data**-free **Audit Record** (entity type counts and metadata only) to PostgreSQL.
 
@@ -38,9 +38,9 @@ flowchart LR
 | :--- | :--- | :--- |
 | `POST` | `/v1/chat/completions` | OpenAI-compatible chat completions (`stream: false` and `stream: true` SSE) |
 | `GET` | `/health` | Process liveness probe |
-| `GET` | `/ready` | Dependency readiness probe (PostgreSQL, Redis, Layer 2 NER, and **Prompt Injection** **Guardrail** when enabled) |
-| `GET` | `/inspector` | Dev/demo Live Redaction Inspector UI (opt-in via `INSPECTOR_ENABLED=true`, zero upstream/vault/audit side effects) |
-| `POST` | `/inspector/inspect` | Dev/demo inspection API returning sanitized text, spans, entity counts, and latency (`INSPECTOR_ENABLED=true`) |
+| `GET` | `/ready` | Dependency readiness probe (PostgreSQL, Redis, Privacy Engine, and **Prompt Injection** **Guardrail** when enabled) |
+| `GET` | `/inspector` | Dev/demo Live Redaction Inspector UI (opt-in via `INSPECTOR_ENABLED=true`, no **Virtual Key** required, zero upstream/vault/audit side effects) |
+| `POST` | `/inspector/inspect` | Dev/demo inspection API returning sanitized text, spans, entity counts, **Secrets** redacted, and latency (`INSPECTOR_ENABLED=true`, no **Virtual Key** required) |
 
 Every `/v1/chat/completions` response includes `X-IronVeil-Request-Id`, `X-IronVeil-Entities-Masked`, `X-IronVeil-Secrets-Redacted`, and `X-IronVeil-Overhead-Ms`. For the full HTTP error contract, PostgreSQL schema, and design decisions, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`GLOSSARY.md`](GLOSSARY.md), and [`docs/adr/`](docs/adr/).
 
@@ -50,7 +50,7 @@ Every `/v1/chat/completions` response includes `X-IronVeil-Request-Id`, `X-IronV
 
 - Python `3.12` and [`uv`](https://docs.astral.sh/uv/)
 - Docker Compose (for PostgreSQL 16 and RAM-only Redis 7)
-- An OpenAI-compatible **Upstream Provider** key (`.env.example` defaults to Gemini's OpenAI-compatible endpoint)
+- Access to an OpenAI-compatible **Upstream Provider** via `UPSTREAM_API_KEY` (`.env.example` defaults to Gemini's OpenAI-compatible endpoint)
 
 ### 1. Install Dependencies & Start Infrastructure
 
@@ -148,7 +148,7 @@ PROMPT_INJECTION_TIMEOUT_SECONDS=2.0
 # PROMPT_INJECTION_MODEL_PATH=/opt/ironveil/models/prompt-injection-v2
 ```
 
-- **Rollback option for Layer 2 NER:** Set `NER_ONNX_BACKEND=gliner` to fall back to V1 FP32 GLiNER (`onnx-community/gliner_multi-v2.1`, `1103.52 MB`) if your workload prefers higher synthetic FP32 recall over the `2.3–2.4x` CPU latency and `70.8%` size savings of V2.
+- **Rollback option for Layer 2 NER:** Set `NER_ONNX_BACKEND=gliner` and either unset `NER_ONNX_MODEL_ID` or set `NER_ONNX_MODEL_ID=onnx-community/gliner_multi-v2.1` to roll back to V1 FP32 GLiNER (`1103.52 MB`) if your workload prefers higher synthetic FP32 recall over the `2.3–2.4x` CPU latency and `70.8%` size savings of V2. (Leaving `NER_ONNX_MODEL_ID` explicitly pinned to the V2 model disables automatic backend model alignment in `Settings`.)
 - **Readiness enforcement:** Once enabled, both ONNX detectors fail closed on missing or invalid `config.json` label mappings and latch `is_ready() == False` on runtime inference failures so `/ready` returns `HTTP 503` and orchestrators stop routing traffic.
 
 ## Benchmark Highlights (V1 vs V2)

@@ -22,7 +22,7 @@ All evaluation datasets contain 100% synthetic data (zero real **Personal Data**
 | [`benchmarks/datasets/v1_indonesian_synthetic.jsonl`](benchmarks/datasets/v1_indonesian_synthetic.jsonl) | 46 | 34 positive + 12 hard-negative Indonesian samples | M2 initial sanity baseline |
 | [`benchmarks/datasets/v2_indonesian_synthetic.jsonl`](benchmarks/datasets/v2_indonesian_synthetic.jsonl) | 140 | 105 positive + 35 hard-negative Indonesian business/CS samples | Primary Layer 1 + Layer 2 NER evaluation |
 | [`benchmarks/datasets/v2_indonesian_holdout.jsonl`](benchmarks/datasets/v2_indonesian_holdout.jsonl) | 72 | 48 positive + 24 hard-negative unseen Indonesian samples | Unseen holdout generalization check |
-| [`benchmarks/datasets/prompt_injection_id_en.jsonl`](benchmarks/datasets/prompt_injection_id_en.jsonl) | 180 | 120 attacks (`55` `id`, `55` `en`, `10` `mixed`; 30 each of `direct_override`, `indirect_injection`, `roleplay_jailbreak`, `system_prompt_extraction`) + 60 `benign_hard_negative` (`28` `id`, `26` `en`, `6` `mixed`) | **Prompt Injection** **Guardrail** ASR/FPR benchmark |
+| [`benchmarks/datasets/prompt_injection_id_en.jsonl`](benchmarks/datasets/prompt_injection_id_en.jsonl) | 180 | 120 **Prompt Injection** samples (`55` `id`, `55` `en`, `10` `mixed`; 30 each of `direct_override`, `indirect_injection`, `roleplay_jailbreak`, `system_prompt_extraction`) + 60 `benign_hard_negative` (`28` `id`, `26` `en`, `6` `mixed`) | **Prompt Injection** **Guardrail** ASR/FPR benchmark |
 
 **Local benchmark host:** Intel64 Family 6 Model 154 Stepping 3 (12 logical cores), Windows 11, `onnxruntime 1.32.0` (`CPUExecutionProvider`), and `gliner 0.2.31` (for GLiNER runs). Install optional ONNX dependencies once before reproducing any command below:
 
@@ -57,7 +57,7 @@ All runs execute through the `NeuralNerDetector` seam combined with Layer 1 dete
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Layer 1 only (deterministic) | n/a | `0.0000` | `0.0000` | `0.5393` | `0.7143` | `0.6039` | `0.0000` (0/35) | `1.57` | `3.61` |
 | V1 FP32 GLiNER (same-host) | `0.50` | `1.0000` (869/869) | `0.9674` (1929/1994) | `0.9821` | `0.9900` | `0.8444` | `0.0000` (0/35) | `106.13` | `292.36` |
-| Track B.1 Local INT8 GLiNER | `0.50` | `0.0000` (0/869) | `0.0000` (0/1994) | `0.5393` | `0.7143` | `0.6039` | `0.0000` (0/35) | `31.91` | `66.36` |
+| Track B.1 Local INT8 GLiNER | `0.50` | `0.0000` (0/869) | `0.0000` (0/1994) | `0.5393` | `0.7143` | not reported | `0.0000` (0/35) | `31.91` | `66.36` |
 | Track B.1 Local INT8 GLiNER | `0.10` | `0.4707` (409/869) | `0.3004` (599/1994) | `0.7294` | `0.8629` | not reported | `0.0571` (2/35) | `23.63` (`101.14`*) | `46.04` (`194.24`*) |
 | **V2 `mDeBERTa-v3` INT8 (default)** | **`0.50`** | **`0.9758` (848/869)** | **`0.8821` (1759/1994)** | **`0.9619`** | **`0.9831`** | **`0.8571`** | **`0.0857` (3/35)** | **`49.21–50.17`** | **`117.05–128.75`** |
 
@@ -67,7 +67,7 @@ All runs execute through the `NeuralNerDetector` seam combined with Layer 1 dete
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Layer 1 only (deterministic) | n/a | `0.0000` | `0.0000` | `0.4659` | `0.7143` | `0.5981` | `0.0000` (0/24) | `1.88` | `2.90` |
 | V1 FP32 GLiNER (same-host) | `0.50` | `1.0000` (357/357) | `0.9255` (1106/1195) | `0.9588` | `0.9777` | `0.7632` | `0.0417` (1/24) | `119.53` | `179.65` |
-| Track B.1 Local INT8 GLiNER | `0.50` | `0.0000` (0/357) | `0.0000` (0/1195) | `0.4659` | `0.7143` | `0.5981` | `0.0000` (0/24) | `38.03` | `90.08` |
+| Track B.1 Local INT8 GLiNER | `0.50` | `0.0000` (0/357) | `0.0000` (0/1195) | `0.4659` | `0.7143` | not reported | `0.0000` (0/24) | `38.03` | `90.08` |
 | Track B.1 Local INT8 GLiNER | `0.10` | `0.6331` (226/357) | `0.1766` (211/1195) | `0.6541` | `0.8571` | not reported | `0.1250` (3/24) | `25.24` (`33.93`*) | `38.62` (`50.11`*) |
 | **V2 `mDeBERTa-v3` INT8 (default)** | **`0.50`** | **`1.0000` (357/357)** | **`0.9197` (1099/1195)** | **`0.9755`** | **`0.9921`** | **`0.8609`** | **`0.0000` (0/24)** | **`35.95–41.21`** | **`70.86–75.05`** |
 
@@ -127,10 +127,24 @@ uv run --extra ner python scripts/benchmark_v1.py \
   --onnx-model-file onnx/model.onnx \
   --postprocess --threshold 0.50 --warmup 2
 
-# Track B.1 Dynamic INT8 GLiNER (NO-GO reproduction)
+# Track B.1 Dynamic INT8 GLiNER (NO-GO reproduction: default t=0.50, recalibrated t=0.10, and clean sweep)
 uv run --extra ner --with onnx python scripts/quantize_ner_onnx.py \
   --model-id onnx-community/gliner_multi-v2.1 \
   --output-dir /tmp/ironveil-gliner-int8
+
+uv run --extra ner python scripts/benchmark_v1.py \
+  --dataset benchmarks/datasets/v2_indonesian_synthetic.jsonl \
+  --mode both --backend gliner \
+  --model-path /tmp/ironveil-gliner-int8 \
+  --onnx-model-file onnx/model_int8.onnx \
+  --postprocess --threshold 0.50 --warmup 2
+
+uv run --extra ner python scripts/benchmark_v1.py \
+  --dataset benchmarks/datasets/v2_indonesian_holdout.jsonl \
+  --mode both --backend gliner \
+  --model-path /tmp/ironveil-gliner-int8 \
+  --onnx-model-file onnx/model_int8.onnx \
+  --postprocess --threshold 0.50 --warmup 2
 
 uv run --extra ner python scripts/benchmark_v1.py \
   --dataset benchmarks/datasets/v2_indonesian_synthetic.jsonl \
@@ -145,13 +159,31 @@ uv run --extra ner python scripts/benchmark_v1.py \
   --model-path /tmp/ironveil-gliner-int8 \
   --onnx-model-file onnx/model_int8.onnx \
   --postprocess --threshold 0.10 --warmup 2
+
+uv run --extra ner python scripts/benchmark_v1.py \
+  --dataset benchmarks/datasets/v2_indonesian_synthetic.jsonl \
+  --mode layer1+layer2 --backend gliner \
+  --model-path /tmp/ironveil-gliner-int8 \
+  --onnx-model-file onnx/model_int8.onnx \
+  --postprocess \
+  --thresholds "0.05,0.08,0.10,0.12,0.15,0.18,0.20,0.25,0.30,0.40,0.50" \
+  --warmup 2
+
+uv run --extra ner python scripts/benchmark_v1.py \
+  --dataset benchmarks/datasets/v2_indonesian_holdout.jsonl \
+  --mode layer1+layer2 --backend gliner \
+  --model-path /tmp/ironveil-gliner-int8 \
+  --onnx-model-file onnx/model_int8.onnx \
+  --postprocess \
+  --thresholds "0.05,0.08,0.10,0.12,0.15,0.18,0.20,0.25,0.30,0.40,0.50" \
+  --warmup 2
 ```
 
 ---
 
 ## 2. Prompt Injection Guardrail (V1 DeBERTa-v3 vs Track A.1 Pretrained vs V2 `mDeBERTa-v3` INT8)
 
-All runs evaluate `OnnxPromptInjectionDetector` against the frozen 180-sample ID+EN dataset (`benchmarks/datasets/prompt_injection_id_en.jsonl`). Lower ASR (Attack Success Rate, missed attacks) and lower Benign FPR (false blocks on benign inputs) are better.
+All runs evaluate `OnnxPromptInjectionDetector` against the frozen 180-sample ID+EN dataset (`benchmarks/datasets/prompt_injection_id_en.jsonl`). Lower ASR (Attack Success Rate, missed **Prompt Injection** payloads) and lower Benign FPR (false blocks on benign inputs) are better.
 
 ### Milestone 4 Exit Criteria & Side-by-Side Comparison
 
@@ -165,7 +197,7 @@ All runs evaluate `OnnxPromptInjectionDetector` against the frozen 180-sample ID
 
 *(For V2 at `t=0.05`, sweep runs recorded `p50 = 27.29 ms / p95 = 38.00 ms` and isolated single-threshold runs recorded `p50 = 43.77 ms / p95 = 71.96 ms`. Metrics remain identical across the `0.04–0.06` threshold plateau.)*
 
-### Per-Category Attack & Hard-Negative Breakdown (V1 vs V2 Default)
+### Per-Category Prompt Injection & Hard-Negative Breakdown (V1 vs V2 Default)
 
 | Category | Samples | V1 (`protectai`, `t=0.50`) | V2 (`Metiutan/...-v2`, `t=0.05`) | Metric |
 | :--- | ---: | ---: | ---: | :--- |
@@ -177,7 +209,7 @@ All runs evaluate `OnnxPromptInjectionDetector` against the frozen 180-sample ID
 
 ### Why V2 Replaced the English-Centric V1 Model
 
-1. **Closing the Indonesian gap:** V1 (`protectai/deberta-v3-base-prompt-injection-v2`) missed `30.91%` of Indonesian attacks and falsely blocked `35.71%` of benign Indonesian customer-support **Requests**. Fine-tuning `microsoft/mdeberta-v3-base` on a leak-checked hybrid ID+EN+code-switched corpus (`7,050` train / `962` val) cut Indonesian ASR by `88%` (`0.0364`) and Indonesian Benign FPR by `80%` (`0.0714`), while catching `30/30` `direct_override`, `30/30` `indirect_injection`, and `10/10` code-switched `mixed` payloads.
+1. **Closing the Indonesian gap:** V1 (`protectai/deberta-v3-base-prompt-injection-v2`) missed `30.91%` of Indonesian **Prompt Injection** payloads and falsely blocked `35.71%` of benign Indonesian customer-support **Requests**. Fine-tuning `microsoft/mdeberta-v3-base` on a leak-checked hybrid ID+EN+code-switched corpus (`7,050` train / `962` val) cut Indonesian ASR by `88%` (`0.0364`) and Indonesian Benign FPR by `80%` (`0.0714`), while catching `30/30` `direct_override`, `30/30` `indirect_injection`, and `10/10` code-switched `mixed` payloads.
 2. **Quantization recipe preserved CPU speed:** Exporting opset-14 linear-weight dynamic `QUInt8` (`onnx/model.onnx`, `322.74 MB`) kept attention `MatMul` ops in FP32 (`p95 = 38.00–71.96 ms`), avoiding the `147.32 ms` `p95` regression observed on `HikmaAI`'s opset-18 full-MatMul INT8 export.
 3. **Threshold calibration:** Sharp probability separation places the optimal operating plateau at `PROMPT_INJECTION_THRESHOLD=0.05` (`0.04–0.06`), wired as IronVeil's runtime default alongside `PROMPT_INJECTION_MODEL_ID=Metiutan/ironveil-mdeberta-v3-prompt-injection-v2`.
 
