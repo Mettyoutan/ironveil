@@ -259,6 +259,97 @@ def test_token_ner_detector_drops_mid_word_subword_fragments_but_keeps_punctuati
     ]
 
 
+def test_token_ner_detector_bridges_standalone_sentencepiece_whitespace_tokens() -> None:
+    text = "Hubungi Arifin Hakim dan Budi Santoso di kantor."
+    arifin_start = text.index("Arifin")
+    arifin_end = arifin_start + len("Arifin")
+    hakim_start = text.index("Hakim")
+    hakim_end = hakim_start + len("Hakim")
+    budi_start = text.index("Budi")
+    budi_end = budi_start + len("Budi")
+    santoso_start = text.index("Santoso")
+    santoso_end = santoso_start + len("Santoso")
+
+    # SentencePiece emits standalone (' ', 'O') before tokens without a leading space marker.
+    # When followed by I-PERSON (Hakim), it must bridge into one span; when followed by B-PERSON
+    # (Santoso), it must still start a new span.
+    batch = TokenPredictionBatch(
+        offsets=(
+            (0, 0),
+            (arifin_start, arifin_end),  # "Arifin" -> B-PERSON
+            (arifin_end, hakim_start),  # " " -> O (standalone whitespace)
+            (hakim_start, hakim_end),  # "Hakim" -> I-PERSON
+            (hakim_end, budi_start),  # " dan " -> O
+            (budi_start, budi_end),  # "Budi" -> B-PERSON
+            (budi_end, santoso_start),  # " " -> O (standalone whitespace)
+            (santoso_start, santoso_end),  # "Santoso" -> B-PERSON (new entity)
+            (0, 0),
+        ),
+        logits=(
+            _logits_for(0),
+            _logits_for(1),  # B-PERSON
+            _logits_for(0),  # O on standalone space
+            _logits_for(2),  # I-PERSON
+            _logits_for(0),
+            _logits_for(1),  # B-PERSON
+            _logits_for(0),  # O on standalone space
+            _logits_for(1),  # B-PERSON
+            _logits_for(0),
+        ),
+        id2label={0: "O", 1: "B-PERSON", 2: "I-PERSON", 3: "B-ADDRESS", 4: "I-ADDRESS"},
+    )
+
+    detector = TokenClassificationNerOnnxDetector(
+        threshold=0.5,
+        postprocess=False,
+        model_loader=lambda *_args: _FakeTokenRunner(batch=batch),
+    )
+
+    spans = detector.detect(text)
+    assert [(s.entity_type, s.text) for s in spans] == [
+        ("PERSON", "Arifin Hakim"),
+        ("PERSON", "Budi"),
+        ("PERSON", "Santoso"),
+    ]
+
+
+def test_token_ner_detector_snaps_multiword_edge_subwords_to_word_boundaries() -> None:
+    text = "Kirim ke Perumahan Permata Hijau Blok B1, Bekasi 17131 sekarang."
+    mahan_start = text.index("mahan")
+    beka_end = text.index("Bekasi") + len("Beka")
+
+    # Multi-word ADDRESS starts mid-word ("mahan" of "Perumahan") and ends
+    # mid-word ("Beka" of "Bekasi").
+    batch = TokenPredictionBatch(
+        offsets=(
+            (0, 0),
+            (text.index("Perumahan"), mahan_start),  # "Peru" -> O
+            (mahan_start, beka_end),  # "mahan Permata Hijau Blok B1, Beka" -> I-ADDRESS
+            (beka_end, text.index("Bekasi") + len("Bekasi")),  # "si" -> O
+            (0, 0),
+        ),
+        logits=(
+            _logits_for(0),
+            _logits_for(0),
+            _logits_for(4),  # I-ADDRESS
+            _logits_for(0),
+            _logits_for(0),
+        ),
+        id2label={0: "O", 1: "B-PERSON", 2: "I-PERSON", 3: "B-ADDRESS", 4: "I-ADDRESS"},
+    )
+
+    detector = TokenClassificationNerOnnxDetector(
+        threshold=0.5,
+        postprocess=False,
+        model_loader=lambda *_args: _FakeTokenRunner(batch=batch),
+    )
+
+    spans = detector.detect(text)
+    assert [(s.entity_type, s.text) for s in spans] == [
+        ("ADDRESS", "Perumahan Permata Hijau Blok B1, Bekasi"),
+    ]
+
+
 def test_token_ner_detector_fails_closed_on_load_error_and_runtime_error() -> None:
     def failing_loader(*_args: object) -> _FakeTokenRunner:
         raise FileNotFoundError("missing onnx/model.onnx")
@@ -354,13 +445,13 @@ def test_settings_ner_onnx_backend_defaults_and_override(monkeypatch: pytest.Mon
     from ironveil.privacy import DEFAULT_GLINER_MODEL_ID, DEFAULT_TOKEN_NER_MODEL_ID
 
     defaults = Settings(_env_file=None)  # type: ignore[call-arg]
-    assert defaults.ner_onnx_backend == "gliner"
-    assert defaults.ner_onnx_model_id == DEFAULT_GLINER_MODEL_ID
+    assert defaults.ner_onnx_backend == "token_classification"
+    assert defaults.ner_onnx_model_id == DEFAULT_TOKEN_NER_MODEL_ID
 
-    monkeypatch.setenv("NER_ONNX_BACKEND", "token_classification")
+    monkeypatch.setenv("NER_ONNX_BACKEND", "gliner")
     overridden = Settings(_env_file=None)  # type: ignore[call-arg]
-    assert overridden.ner_onnx_backend == "token_classification"
-    assert overridden.ner_onnx_model_id == DEFAULT_TOKEN_NER_MODEL_ID
+    assert overridden.ner_onnx_backend == "gliner"
+    assert overridden.ner_onnx_model_id == DEFAULT_GLINER_MODEL_ID
 
     monkeypatch.setenv("NER_ONNX_MODEL_ID", "custom/ner-model")
     explicit = Settings(_env_file=None)  # type: ignore[call-arg]

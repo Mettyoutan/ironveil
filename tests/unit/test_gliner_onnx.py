@@ -52,7 +52,8 @@ class _FakeGlinerModel:
 def test_settings_ner_onnx_defaults_and_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     defaults = Settings(_env_file=None)  # type: ignore[call-arg]
     assert defaults.ner_onnx_enabled is False
-    assert defaults.ner_onnx_model_id == "onnx-community/gliner_multi-v2.1"
+    assert defaults.ner_onnx_backend == "token_classification"
+    assert defaults.ner_onnx_model_id == "Metiutan/ironveil-mdeberta-v3-ner-v2"
     assert defaults.ner_onnx_model_path is None
     assert defaults.ner_onnx_threshold == 0.5
 

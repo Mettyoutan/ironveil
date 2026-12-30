@@ -39,8 +39,8 @@ class Settings(BaseSettings):
     budget_timeout_seconds: float = Field(default=2.0, gt=0.0)
 
     ner_onnx_enabled: bool = False
-    ner_onnx_backend: NerOnnxBackend = "gliner"
-    ner_onnx_model_id: str = DEFAULT_GLINER_MODEL_ID
+    ner_onnx_backend: NerOnnxBackend = "token_classification"
+    ner_onnx_model_id: str = DEFAULT_TOKEN_NER_MODEL_ID
     ner_onnx_model_path: str | None = None
     ner_onnx_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     inspector_enabled: bool = False
@@ -53,11 +53,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _align_ner_default_model_id(self) -> Self:
-        if (
-            self.ner_onnx_backend == "token_classification"
-            and "ner_onnx_model_id" not in self.model_fields_set
-        ):
-            self.ner_onnx_model_id = DEFAULT_TOKEN_NER_MODEL_ID
+        if self.ner_onnx_backend == "gliner" and "ner_onnx_model_id" not in self.model_fields_set:
+            self.ner_onnx_model_id = DEFAULT_GLINER_MODEL_ID
         return self
 
 

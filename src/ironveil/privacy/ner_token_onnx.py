@@ -148,6 +148,15 @@ def _has_word_boundaries(text: str, start: int, end: int) -> bool:
     return not (end < len(text) and text[end - 1].isalnum() and text[end].isalnum())
 
 
+def _snap_word_boundaries(text: str, start: int, end: int) -> tuple[int, int]:
+    """Expand mid-word span edges outward to the enclosing alphanumeric word boundaries."""
+    while start > 0 and text[start].isalnum() and text[start - 1].isalnum():
+        start -= 1
+    while end < len(text) and text[end - 1].isalnum() and text[end].isalnum():
+        end += 1
+    return start, end
+
+
 def _decode_bio_spans(
     text: str,
     batch: TokenPredictionBatch,
@@ -160,6 +169,22 @@ def _decode_bio_spans(
             f"Token offsets length ({len(batch.offsets)}) does not match "
             f"logits length ({len(batch.logits)})."
         )
+
+    decoded_tokens: list[tuple[int, int, str, str | None, float]] = []
+    for (raw_start, raw_end), token_logits in zip(batch.offsets, batch.logits, strict=True):
+        # Special tokens ([CLS], [SEP], [PAD]) carry (0, 0) or empty offsets.
+        if raw_end <= raw_start:
+            decoded_tokens.append((0, 0, "SPECIAL", None, 0.0))
+            continue
+        # SentencePiece can emit standalone whitespace tokens labeled 'O' between
+        # consecutive words of the same entity (e.g. B-PERSON, (' ', O), I-PERSON).
+        if text[raw_start:raw_end].isspace():
+            decoded_tokens.append((raw_start, raw_end, "WS", None, 0.0))
+            continue
+        pred_idx, prob = _softmax_argmax(token_logits)
+        raw_label = batch.id2label.get(pred_idx, "O")
+        prefix, entity = _parse_bio_tag(raw_label)
+        decoded_tokens.append((raw_start, raw_end, prefix, entity, prob))
 
     spans: list[DetectedSpan] = []
     cur_entity: str | None = None
@@ -189,18 +214,39 @@ def _decode_bio_spans(
                             source="neural_ner",
                         )
                     )
+                elif any(ch.isspace() for ch in text[s_start:s_end]):
+                    snapped_start, snapped_end = _snap_word_boundaries(text, s_start, s_end)
+                    spans.append(
+                        DetectedSpan(
+                            entity_type=cur_entity,
+                            start=snapped_start,
+                            end=snapped_end,
+                            score=mean_score,
+                            text=text[snapped_start:snapped_end],
+                            source="neural_ner",
+                        )
+                    )
         cur_entity = None
         cur_scores = []
 
-    for (raw_start, raw_end), token_logits in zip(batch.offsets, batch.logits, strict=True):
-        # Special tokens ([CLS], [SEP], [PAD]) carry (0, 0) or empty offsets.
-        if raw_end <= raw_start:
+    for idx, (raw_start, raw_end, prefix, entity, prob) in enumerate(decoded_tokens):
+        if prefix == "SPECIAL":
             _flush()
             continue
 
-        pred_idx, prob = _softmax_argmax(token_logits)
-        raw_label = batch.id2label.get(pred_idx, "O")
-        prefix, entity = _parse_bio_tag(raw_label)
+        if prefix == "WS":
+            if cur_entity is not None:
+                next_idx = idx + 1
+                while next_idx < len(decoded_tokens) and decoded_tokens[next_idx][2] == "WS":
+                    next_idx += 1
+                if (
+                    next_idx < len(decoded_tokens)
+                    and decoded_tokens[next_idx][2] == "I"
+                    and decoded_tokens[next_idx][3] == cur_entity
+                ):
+                    continue
+            _flush()
+            continue
 
         if prefix == "O" or entity is None:
             _flush()
