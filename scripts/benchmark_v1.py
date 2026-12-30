@@ -44,7 +44,7 @@ def _build_layer2_engine(
     model_id: str | None,
     model_path: Path | None,
     threshold: float,
-    backend: NerOnnxBackend = "gliner",
+    backend: NerOnnxBackend = "token_classification",
     onnx_model_file: str | None = None,
     postprocess: bool = True,
 ) -> DefaultPrivacyEngine:
@@ -89,8 +89,8 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("gliner", "token_classification"),
         default=settings.ner_onnx_backend,
         help=(
-            "Layer 2 Neural NER adapter backend: gliner (default) or token_classification "
-            "(BIO mDeBERTa-v3/IndoBERT ONNX)."
+            "Layer 2 Neural NER adapter backend: token_classification (default, "
+            "BIO mDeBERTa-v3/IndoBERT ONNX) or gliner."
         ),
     )
     parser.add_argument(

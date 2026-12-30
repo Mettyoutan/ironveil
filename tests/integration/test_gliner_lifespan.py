@@ -63,6 +63,7 @@ def test_lifespan_fails_closed_when_ner_onnx_enabled_and_model_load_fails(
         settings=Settings(
             _env_file=None,  # type: ignore[call-arg]
             ner_onnx_enabled=True,
+            ner_onnx_backend="gliner",
             ner_onnx_model_path=str(missing_dir),
             readiness_timeout_seconds=1.0,
         ),

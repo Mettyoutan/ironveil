@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 import ironveil.app as app_module
 from ironveil.config import Settings
 from ironveil.privacy import (
+    DEFAULT_TOKEN_NER_MODEL_ID,
     DefaultPrivacyEngine,
     NerOnnxBackend,
     TokenClassificationNerOnnxDetector,
@@ -58,14 +59,14 @@ def test_lifespan_wires_token_classification_backend_end_to_end(
 
     def _fake_factory(
         *,
-        backend: NerOnnxBackend = "gliner",
+        backend: NerOnnxBackend = "token_classification",
         model_id: str | None = None,
         model_path: str | None = None,
         threshold: float = 0.5,
     ) -> TokenClassificationNerOnnxDetector:
         init_calls.append((backend, model_id, model_path, threshold))
         return TokenClassificationNerOnnxDetector(
-            model_id=model_id or "Metiutan/ironveil-mdeberta-v3-ner-v2",
+            model_id=model_id or DEFAULT_TOKEN_NER_MODEL_ID,
             model_path=model_path,
             threshold=threshold,
             model_loader=lambda *_args: _StubRunner(),
@@ -78,9 +79,6 @@ def test_lifespan_wires_token_classification_backend_end_to_end(
         settings=Settings(
             _env_file=None,  # type: ignore[call-arg]
             ner_onnx_enabled=True,
-            ner_onnx_backend="token_classification",
-            ner_onnx_model_id="Metiutan/ironveil-mdeberta-v3-ner-v2",
-            ner_onnx_threshold=0.55,
             readiness_timeout_seconds=1.0,
         ),
         upstream=FakeUpstream(
@@ -103,9 +101,7 @@ def test_lifespan_wires_token_classification_backend_end_to_end(
             },
         )
 
-    assert init_calls == [
-        ("token_classification", "Metiutan/ironveil-mdeberta-v3-ner-v2", None, 0.55)
-    ]
+    assert init_calls == [("token_classification", DEFAULT_TOKEN_NER_MODEL_ID, None, 0.5)]
     assert ready_resp.status_code == 200
     assert ready_resp.json()["checks"]["privacy_engine"] == "ok"
 
@@ -129,7 +125,6 @@ def test_lifespan_token_classification_fails_closed_when_model_missing(tmp_path:
         settings=Settings(
             _env_file=None,  # type: ignore[call-arg]
             ner_onnx_enabled=True,
-            ner_onnx_backend="token_classification",
             ner_onnx_model_path=str(missing_dir),
             readiness_timeout_seconds=1.0,
         ),

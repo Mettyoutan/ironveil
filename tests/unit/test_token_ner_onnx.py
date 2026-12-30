@@ -459,3 +459,21 @@ def test_settings_ner_onnx_backend_defaults_and_override(monkeypatch: pytest.Mon
 
     with pytest.raises(ValidationError):
         Settings(_env_file=None, ner_onnx_backend="invalid")  # type: ignore[call-arg,arg-type]
+
+
+def test_build_neural_ner_detector_defaults_to_token_classification(tmp_path: Path) -> None:
+    from ironveil.privacy import (
+        DEFAULT_GLINER_MODEL_ID,
+        DEFAULT_TOKEN_NER_MODEL_ID,
+        GlinerOnnxDetector,
+        build_neural_ner_detector,
+    )
+
+    missing_dir = tmp_path / "missing-weights"
+    default_detector = build_neural_ner_detector(model_path=missing_dir)
+    assert isinstance(default_detector, TokenClassificationNerOnnxDetector)
+    assert default_detector._model_id == DEFAULT_TOKEN_NER_MODEL_ID
+
+    gliner_detector = build_neural_ner_detector(backend="gliner", model_path=missing_dir)
+    assert isinstance(gliner_detector, GlinerOnnxDetector)
+    assert gliner_detector._model_id == DEFAULT_GLINER_MODEL_ID

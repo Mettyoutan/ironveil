@@ -32,7 +32,7 @@ NerOnnxBackend = Literal["gliner", "token_classification"]
 
 def build_neural_ner_detector(
     *,
-    backend: NerOnnxBackend = "gliner",
+    backend: NerOnnxBackend = "token_classification",
     model_id: str | None = None,
     model_path: str | Path | None = None,
     threshold: float = 0.5,
