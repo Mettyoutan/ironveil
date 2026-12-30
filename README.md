@@ -1,8 +1,8 @@
 # IronVeil
 
-IronVeil is a drop-in, OpenAI-compatible privacy and security gateway that sits between your applications and external AI providers (such as OpenAI, Gemini, Groq, OpenRouter, vLLM, or Ollama). It automatically masks Indonesian personal data under UU PDP No. 27/2022 before prompts leave your infrastructure, restores the original values in the AI response (including live streaming), permanently redacts leaked credentials, blocks prompt injections, enforces monthly per-tenant token budgets, and writes personal-data-free audit records.
+IronVeil is a privacy and security proxy that sits between your applications and external AI providers (such as Gemini, OpenAI, Groq, OpenRouter, vLLM, or Ollama). It automatically masks Indonesian personal data under UU PDP No. 27/2022 before prompts leave your infrastructure, restores the original values in the AI response (including live streaming), permanently redacts leaked credentials, blocks prompt injections, enforces monthly per-tenant token budgets, and writes personal-data-free audit records.
 
-You do not need to rewrite your application code. Point any OpenAI SDK client at IronVeil with a tenant Virtual Key, and every request passes through the same privacy and security boundary before reaching an external model.
+You do not need to rewrite your application code. IronVeil works as a drop-in proxy for any OpenAI-compatible SDK, so you only change your base URL and API key (using a tenant Virtual Key), and every request passes through the same privacy and security boundary before reaching an external model.
 
 ## Direct LLM API vs. Through IronVeil
 
