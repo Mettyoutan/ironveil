@@ -176,33 +176,44 @@ Designed around deep modules: small interfaces at clean seams, complex logic hid
 
 ```text
 ironveil/
+├── BENCHMARKS.md              # Consolidated V1 vs V2 benchmark report
+├── CODING_STANDARDS.md
 ├── GLOSSARY.md
+├── README.md
 ├── docker-compose.yml
 ├── pyproject.toml
+├── benchmarks/                # Frozen datasets & Track A/B evaluation reports
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   └── adr/
 ├── migrations/
 │   └── 0001_initial_schema.sql
+├── training/                  # Isolated Colab T4 training & ONNX INT8 export pipelines
 ├── src/ironveil/
 │   ├── app.py                 # Thin FastAPI composition root & HTTP handlers
 │   ├── config.py              # Typed Pydantic settings from environment
 │   ├── auth/                  # Module: TenantAuthenticator (Virtual Key -> Tenant)
+│   ├── proxy/                 # Module: RequestProxy (end-to-end proxy orchestration)
+│   ├── inspector/             # Module: Dev-only /inspector service & HTML UI
 │   ├── privacy/               # Module: PrivacyEngine (Layer 1 + Layer 2 + Overlap Resolver)
 │   │   ├── engine.py          # Public interface: mask_messages()
+│   │   ├── primitives.py      # Shared span primitives, overlap resolution, rehydration
 │   │   ├── deterministic.py   # NIK Kemendagri, NPWP, HP, Luhn, Presidio context
 │   │   ├── secrets.py         # Shannon entropy + credential regex patterns
-│   │   └── ner_onnx.py        # M2: GLiNER / IndoBERT ONNX adapter
+│   │   ├── ner_token_onnx.py  # Default Layer 2: BIO token-classification ONNX adapter (M4)
+│   │   ├── ner_onnx.py        # Legacy Layer 2: GLiNER ONNX adapter (M2 rollback)
+│   │   └── postprocess.py     # Deterministic post-processing guardrails for neural spans
 │   ├── vault/                 # Module: EphemeralVault (RedisVault + InMemoryVault)
 │   ├── streaming/             # Module: StreamRehydrator (pure zero-I/O sliding window)
 │   ├── upstream/              # Module: UpstreamClient (OpenAICompatibleUpstream + Fake)
 │   ├── audit/                 # Module: AuditLogger (PostgresAuditLogger + InMemory)
-│   ├── guardrails/            # M3: Prompt Injection ONNX (non-system) + Output Secret Redaction
-│   └── ratelimit/             # M3: Redis Token Budget gate (Fail-Open, UTC monthly)
+│   ├── guardrails/            # M3/M4: Prompt Injection ONNX (non-system) + Output Secret Redaction
+│   ├── ratelimit/             # M3: Redis Token Budget gate (Fail-Open, UTC monthly)
+│   └── eval/                  # Shared dataset loaders, char-level & injection eval metrics
 ├── scripts/
 │   └── demo_cs_bank.py        # OpenAI SDK drop-in demo (Indonesian CS Bank scenario)
 └── tests/
-    ├── unit/                  # Deterministic recognizers, secrets, StreamRehydrator
+    ├── unit/                  # Deterministic recognizers, secrets, StreamRehydrator, ONNX adapters
     └── integration/           # Full FastAPI proxy with FakeUpstream + Fail-Closed tests
 ```
 
@@ -228,4 +239,4 @@ ironveil/
 | **M1 (W1–2)** | Repo scaffold, Docker Compose (Redis + Postgres), Virtual Key auth, OpenAI proxy (stream & non-stream), Layer 1 (NIK/NPWP/HP/Luhn + Presidio context + Secret Scanner), Redis Ephemeral Vault, SSE `StreamRehydrator`, Postgres non-PII `audit_logs`, Fail-Closed `503`. | `pytest` proves: (a) NIK/NPWP/Luhn & hard-negative order IDs pass, (b) split SSE chunks (`"<IV_N"` + `"IK_1>"`) rehydrate cleanly, (c) detector timeout returns `503`, (d) Redis key deleted post-stream, (e) 0 raw PII in Postgres, (f) `demo_cs_bank.py` runs end-to-end via OpenAI SDK. |
 | **M2 (W3)** | Layer 2 `GLiNER` ONNX parallel adapter + thin `/inspector` UI + V1 baseline metrics (Recall, Precision, FPR, p50/p95 latency). | `pytest` + benchmark script reports V1 Recall/FPR on synthetic Indonesian dataset & proxy overhead latency. |
 | **M3 (W4)** | Per-Tenant UTC monthly **Token Budget** (`429` + `Retry-After`, Fail-Open on Redis errors, `stream_options.include_usage`), **Prompt Injection** ONNX (`400`, opt-in env flag, Fail-Closed `503` when enabled, per-message non-`system` before `PrivacyEngine`), **Output Secret Redaction** (in-place via `SecretDetector` before **Rehydration**, sliding-window on SSE). | `pytest` proves `429` budget enforcement & Fail-Open behavior, Output Secret Redaction on non-stream + split SSE chunks, and ASR + FPR eval on 100+ ID+EN injection payloads & benign hard-negatives. |
-| **M4 (W5–6)** | Fine-tune IndoBERT/GLiNER on IndoNLU + synthetic Indonesian business dataset (Colab T4) → ONNX INT8 → `BENCHMARKS.md` (V1 vs V2). | Side-by-side V1 vs V2 F1/Recall/Latency table reproduced by eval script. |
+| **M4 (W5–6)** | Fine-tune multilingual `mDeBERTa-v3-base` (Colab T4) → ONNX INT8 for both **Prompt Injection V2** (sequence classification) and **Layer 2 BIO NER V2** (token classification for `PERSON` & `ADDRESS`, default backend) → `BENCHMARKS.md` (V1 vs V2). | Side-by-side V1 vs V2 ASR/FPR, Char Recall/F1, and CPU latency tables reproduced by eval scripts. |

@@ -8,6 +8,10 @@ from typing import Self
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from ironveil.guardrails.prompt_injection import (
+    DEFAULT_PROMPT_INJECTION_MODEL_ID,
+    DEFAULT_PROMPT_INJECTION_THRESHOLD,
+)
 from ironveil.privacy import NerOnnxBackend
 from ironveil.privacy.ner_onnx import DEFAULT_GLINER_MODEL_ID
 from ironveil.privacy.ner_token_onnx import DEFAULT_TOKEN_NER_MODEL_ID
@@ -46,9 +50,13 @@ class Settings(BaseSettings):
     inspector_enabled: bool = False
 
     prompt_injection_enabled: bool = False
-    prompt_injection_model_id: str = "Metiutan/ironveil-mdeberta-v3-prompt-injection-v2"
+    prompt_injection_model_id: str = DEFAULT_PROMPT_INJECTION_MODEL_ID
     prompt_injection_model_path: str | None = None
-    prompt_injection_threshold: float = Field(default=0.05, ge=0.0, le=1.0)
+    prompt_injection_threshold: float = Field(
+        default=DEFAULT_PROMPT_INJECTION_THRESHOLD,
+        ge=0.0,
+        le=1.0,
+    )
     prompt_injection_timeout_seconds: float = Field(default=2.0, gt=0.0)
 
     @model_validator(mode="after")

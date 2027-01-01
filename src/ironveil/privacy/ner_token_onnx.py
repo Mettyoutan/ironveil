@@ -347,8 +347,8 @@ class _DefaultTokenClassificationRunner:
             for pair, row in zip(win_offsets, win_logits, strict=True):
                 start, end = int(pair[0]), int(pair[1])
                 if end <= start:
-                    merged_offsets.append((0, 0))
-                    merged_logits.append(tuple(float(v) for v in row))
+                    # Skip special/padding tokens ([CLS], [SEP], [PAD]) so window boundaries
+                    # do not inject synthetic SPECIAL flushes that split straddling entities.
                     continue
                 if win_idx > 0 and start < last_covered_end:
                     continue

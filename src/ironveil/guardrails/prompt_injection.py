@@ -18,6 +18,7 @@ DEFAULT_PROMPT_INJECTION_MODEL_ID = "Metiutan/ironveil-mdeberta-v3-prompt-inject
 DEFAULT_PROMPT_INJECTION_THRESHOLD = 0.05
 DEFAULT_PROMPT_INJECTION_ONNX_FILE = "onnx/model.onnx"
 _DEFAULT_MAX_LENGTH = 512
+_DEFAULT_STRIDE = 64
 
 
 class PromptInjectionUnavailableError(RuntimeError):
@@ -127,11 +128,17 @@ class _DefaultOnnxRunner:
         session: Any,
         injection_label_index: int = 1,
         max_length: int = _DEFAULT_MAX_LENGTH,
+        stride: int = _DEFAULT_STRIDE,
     ) -> None:
+        if max_length <= 0:
+            raise ValueError("max_length must be positive.")
+        if not 0 <= stride < max_length:
+            raise ValueError("stride must satisfy 0 <= stride < max_length.")
         self._tokenizer = tokenizer
         self._session = session
         self.injection_label_index = injection_label_index
         self._max_length = max_length
+        self._stride = stride
         self._input_names = {inp.name for inp in session.get_inputs()}
 
     def predict_logits(self, text: str) -> Sequence[float]:
@@ -140,9 +147,13 @@ class _DefaultOnnxRunner:
         encoded = self._tokenizer(
             text,
             return_tensors="np",
+            return_overflowing_tokens=True,
             truncation=True,
             max_length=self._max_length,
+            stride=self._stride,
+            padding=True,
         )
+        encoded.pop("overflow_to_sample_mapping", None)
         feeds = {
             name: np.asarray(value, dtype=np.int64)
             for name, value in encoded.items()
@@ -150,14 +161,27 @@ class _DefaultOnnxRunner:
         }
         outputs = self._session.run(None, feeds)
         logits = np.asarray(outputs[0], dtype=np.float64)
-        if logits.ndim == 2:
-            row = logits[0].tolist()
-        elif logits.ndim == 1:
-            row = logits.tolist()
-        else:
+        if logits.ndim == 1:
+            return tuple(float(v) for v in logits.tolist())
+        if logits.ndim != 2:
             raise ValueError(f"Unexpected logits rank: {logits.ndim}")
+        if logits.shape[0] == 0:
+            raise ValueError("Model returned empty logits batch.")
 
-        return tuple(float(v) for v in row)
+        best_row: tuple[float, ...] | None = None
+        best_score = -1.0
+        for raw_row in logits.tolist():
+            row = tuple(float(v) for v in raw_row)
+            score = _logits_to_injection_score(
+                row,
+                injection_label_index=self.injection_label_index,
+            )
+            if best_row is None or score > best_score:
+                best_row = row
+                best_score = score
+
+        assert best_row is not None
+        return best_row
 
 
 def _default_model_loader(
@@ -169,7 +193,11 @@ def _default_model_loader(
     from huggingface_hub import hf_hub_download
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(source, local_files_only=local_files_only)
+    tokenizer = AutoTokenizer.from_pretrained(
+        source,
+        local_files_only=local_files_only,
+        use_fast=True,
+    )
 
     if local_files_only:
         base = Path(source)

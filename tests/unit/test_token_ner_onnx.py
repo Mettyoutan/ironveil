@@ -477,3 +477,84 @@ def test_build_neural_ner_detector_defaults_to_token_classification(tmp_path: Pa
     gliner_detector = build_neural_ner_detector(backend="gliner", model_path=missing_dir)
     assert isinstance(gliner_detector, GlinerOnnxDetector)
     assert gliner_detector._model_id == DEFAULT_GLINER_MODEL_ID
+
+
+def test_default_token_runner_does_not_split_entity_straddling_sliding_window_boundary() -> None:
+    import numpy as np
+
+    from ironveil.privacy.ner_token_onnx import _DefaultTokenClassificationRunner
+
+    text = "Nasabah Budi Santoso tinggal di Jakarta."
+    budi_start = text.index("Budi")
+    budi_end = budi_start + len("Budi")
+    santoso_start = text.index("Santoso")
+    santoso_end = santoso_start + len("Santoso")
+
+    class _FakeInput:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _FakeTokenizer:
+        def __call__(self, raw_text: str, **_kwargs: object) -> dict[str, object]:
+            assert raw_text == text
+            # Window 0 ends on "Budi" followed by [SEP], [PAD];
+            # Window 1 starts with [CLS], repeats "Budi" (stride overlap), then "Santoso".
+            return {
+                "input_ids": np.zeros((2, 5), dtype=np.int64),
+                "attention_mask": np.ones((2, 5), dtype=np.int64),
+                "offset_mapping": np.array(
+                    [
+                        [[0, 0], [0, 7], [budi_start - 1, budi_end], [0, 0], [0, 0]],
+                        [
+                            [0, 0],
+                            [budi_start - 1, budi_end],
+                            [santoso_start - 1, santoso_end],
+                            [santoso_end, len(text)],
+                            [0, 0],
+                        ],
+                    ],
+                    dtype=np.int64,
+                ),
+                "overflow_to_sample_mapping": np.array([0, 0], dtype=np.int64),
+            }
+
+    class _FakeSession:
+        def get_inputs(self) -> list[_FakeInput]:
+            return [_FakeInput("input_ids"), _FakeInput("attention_mask")]
+
+        def run(self, _output_names: object, _feeds: dict[str, object]) -> list[object]:
+            return [
+                np.array(
+                    [
+                        [
+                            _logits_for(0),  # [CLS]
+                            _logits_for(0),  # Nasabah -> O
+                            _logits_for(1),  # " Budi" -> B-PERSON
+                            _logits_for(0),  # [SEP]
+                            _logits_for(0),  # [PAD]
+                        ],
+                        [
+                            _logits_for(0),  # [CLS]
+                            _logits_for(1),  # " Budi" (overlapped) -> B-PERSON
+                            _logits_for(2),  # " Santoso" -> I-PERSON
+                            _logits_for(0),  # " tinggal di Jakarta." -> O
+                            _logits_for(0),  # [SEP]
+                        ],
+                    ],
+                    dtype=np.float32,
+                )
+            ]
+
+    runner = _DefaultTokenClassificationRunner(
+        tokenizer=_FakeTokenizer(),
+        session=_FakeSession(),
+        id2label={0: "O", 1: "B-PERSON", 2: "I-PERSON", 3: "B-ADDRESS", 4: "I-ADDRESS"},
+    )
+    detector = TokenClassificationNerOnnxDetector(
+        threshold=0.5,
+        postprocess=False,
+        model_loader=lambda *_args: runner,
+    )
+
+    spans = detector.detect(text)
+    assert [(s.entity_type, s.text) for s in spans] == [("PERSON", "Budi Santoso")]

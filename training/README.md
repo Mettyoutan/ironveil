@@ -52,7 +52,7 @@ Triggered by Track B.1 (`benchmarks/layer2_ner_int8_benchmark.md`) after dynamic
 - `training/ner/synthetic_corpus.py` — Deterministic synthetic Indonesian, English, and code-switched corpus covering `PERSON`, `ADDRESS`, mixed Layer 1 + Layer 2 texts (with synthetic NIK/NPWP/phone labeled `O`), and matched `hard_negative` examples.
 - `training/ner/build_dataset.py` — Hybrid NER dataset builder combining the synthetic corpus with WikiANN `id`/`en` `PER`-only spans (leaving non-address `LOC`/`ORG` as `O`), enforcing the shared zero-leakage gate against all frozen `benchmarks/datasets/*.jsonl` files (v1, v2 synthetic, v2 unseen holdout) before writing `train.jsonl`, `val.jsonl`, and `manifest.json`.
 - `training/ner/train.py` — Reproducible `microsoft/mdeberta-v3-base` (`AutoModelForTokenClassification`) fine-tuning script (supports `--base-model indobenchmark/indobert-base-p1` fallback if RAM/latency exceeds target).
-- `training/ner/export_and_publish.py` — Exports the best checkpoint to ONNX INT8 (`onnx/model.onnx`, opset 14, linear-weight dynamic `QUInt8`), runs PyTorch-vs-ONNX token-prediction parity checks, validates the fail-closed BIO `id2label` contract, generates `README.md`, and optionally publishes to Hugging Face Hub.
+- `training/ner/export_and_publish.py` — Exports the best checkpoint to ONNX INT8 (`onnx/model.onnx`, opset 14, full dynamic `QUInt8` including embedding `Gather` weights), runs PyTorch-vs-ONNX token-prediction parity checks, validates the fail-closed BIO `id2label` contract, generates `README.md`, and optionally publishes to Hugging Face Hub.
 - `training/ner/colab_t4_train.ipynb` — Ready-to-run Google Colab T4 notebook chaining steps 1–6 end to end.
 
 ### Local Offline Dry-Run (No GPU or Training Dependencies Required)
