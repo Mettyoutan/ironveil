@@ -1,14 +1,31 @@
 # IronVeil
 
-IronVeil is a privacy and security proxy that sits between your applications and external AI providers (such as Gemini, OpenAI, Groq, OpenRouter, vLLM, or Ollama). It automatically masks Indonesian personal data under UU PDP No. 27/2022 before prompts leave your infrastructure, restores the original values in the AI response (including live streaming), permanently redacts leaked credentials, blocks prompt injections, enforces monthly per-tenant token budgets, and writes personal-data-free audit records.
+[![CI](https://github.com/Mettyoutan/ironveil/actions/workflows/ci.yml/badge.svg)](https://github.com/Mettyoutan/ironveil/actions/workflows/ci.yml)
+![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![PostgreSQL 16](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+![Redis 7](https://img.shields.io/badge/Redis-7-DC382D?logo=redis&logoColor=white)
+![ONNX Runtime](https://img.shields.io/badge/ONNX_Runtime-CPU_INT8-005CED?logo=onnx&logoColor=white)
 
-You do not need to rewrite your application code. IronVeil works as a drop-in proxy for any OpenAI-compatible SDK, so you only change your base URL and API key (using a tenant Virtual Key), and every request passes through the same privacy and security boundary before reaching an external model.
+**IronVeil is a privacy and security proxy that sits between your applications and external AI providers** (Gemini, OpenAI, Groq, OpenRouter, vLLM, or Ollama). Point any OpenAI-compatible SDK at IronVeil by changing `base_url` and `api_key`: Indonesian personal data under UU PDP No. 27/2022 is masked before egress and restored in the response (including SSE streaming), leaked secrets are permanently redacted, and prompt injections are blocked on local CPU.
+
+### Hard Guarantees & Proven Local-CPU Accuracy
+
+**Enforced by architecture (hard invariants):**
+- **Fail-closed privacy boundary:** Any error or timeout in auth, prompt-injection scanning, privacy detection, or vault storage returns `HTTP 503`. Uninspected text never leaves your network.
+- **Zero personal data on disk or in audit logs:** Placeholder mappings live only in RAM-only Redis per request and are deleted right after rehydration. PostgreSQL audit records store entity counts and metadata only.
+- **Zero secret rehydration:** Detected API keys, JWTs, private keys, and DB URIs are replaced with `<REDACTED_SECRET_N>` in both directions (or blocked with `HTTP 400`) and never enter the vault.
+
+**Measured on frozen, zero-leakage CPU benchmarks (no GPU required):**
+- **100% F1 / 0% false positives** on structured Indonesian IDs & secrets (`NIK`, `NPWP`, phone, payment card, credentials) at `2.9–3.6 ms` CPU `p95`.
+- **100% `PERSON` recall / 92.0% `ADDRESS` recall / 0% false positives** on the unseen Indonesian holdout (`70.9–75.1 ms` CPU `p95`).
+- **97.5% prompt injections blocked** (`96.4%` Indonesian, `98.2%` English, `100%` code-switched; `97.1%` F1) at `38.0–72.0 ms` CPU `p95`.
 
 ## Direct LLM API vs. Through IronVeil
 
 | Concern | Direct External LLM API | Routed Through IronVeil |
 | :--- | :--- | :--- |
-| Customer personal data (NIK, NPWP, names, phones, addresses) | Sent in plaintext to third-party servers | Masked into synthetic placeholders before egress and restored on return |
+| Customer personal data (NIK, NPWP, names, phones, addresses) | Sent in plaintext to third-party servers | Masked into per-request placeholders before egress and restored on return |
 | Leaked API keys, JWTs, or database URIs | Exposed to external providers and potentially echoed back | Permanently redacted (`<REDACTED_SECRET_N>`) in both directions, or blocked with `HTTP 400` |
 | Prompt injection attacks (Indonesian & English) | Relies solely on system prompt hygiene | Scored locally on CPU before masking and blocked with `HTTP 400` |
 | Per-team usage control | Shared provider key with no per-app cap | Per-tenant Virtual Keys with monthly UTC token budgets (`HTTP 429` + `Retry-After`) |
@@ -17,7 +34,7 @@ You do not need to rewrite your application code. IronVeil works as a drop-in pr
 
 ## How a Request Looks
 
-Using 100% synthetic Indonesian customer-support data, here is what happens on a single chat completion request:
+Using 100% synthetic Indonesian customer-support data, here is a single chat completion request end to end:
 
 **1. Your app sends:**
 
@@ -33,7 +50,7 @@ Tolong cek NIK <IV_NIK_1> atas nama <IV_PERSON_1> untuk pesanan ORDER-9988776655
 Debug key: <REDACTED_SECRET_1>
 ```
 
-Personal data (`NIK` and person name) is replaced with per-request placeholders stored temporarily in RAM-only Redis. The 16-digit order ID stays untouched. The leaked key is permanently redacted and never enters the vault.
+Personal data (`NIK` and person name) is replaced with temporary placeholders in RAM-only Redis. The 16-digit order ID stays untouched, and the leaked key is permanently redacted.
 
 **3. What your app gets back:**
 
@@ -42,71 +59,41 @@ Halo Budi Santoso, verifikasi untuk NIK 3273011508950001 dan pesanan ORDER-99887
 Catatan: kredensial <REDACTED_SECRET_1> telah disensor demi keamanan.
 ```
 
-IronVeil restores `Budi Santoso` and `3273011508950001` as the response arrives (even when placeholders are split across Server-Sent Events streaming chunks) and deletes the temporary Redis mapping immediately after. The redacted secret stays hidden.
+IronVeil restores `Budi Santoso` and `3273011508950001` as chunks arrive (even across split SSE frames), then deletes the Redis mapping immediately. The redacted secret stays hidden.
 
-## Core Capabilities
+![IronVeil Live Redaction Inspector showing Layer 1 deterministic NIK masking, Layer 2 neural PERSON masking, and irreversible Secret redaction in 69.79 ms](docs/assets/inspector-demo.png)
 
-- **Two-layer Indonesian personal data masking & streaming rehydration:** Layer 1 runs deterministic validators for structured identifiers (Kemendagri NIK with province and birth-date checks, NPWP, Indonesian phone numbers, Luhn-validated payment cards, and Presidio context recognizers). Layer 2 runs a local multilingual `mDeBERTa-v3-base` ONNX INT8 token-classification model for `PERSON` and `ADDRESS` spans. Both layers execute in parallel over the raw text with deterministic precedence (`Secret > Deterministic > Neural NER`), mask all message roles (`system`, `user`, `assistant`), and restore placeholders through a zero-I/O sliding-window SSE `StreamRehydrator`.
-- **Irreversible secret redaction (ingress & egress):** Detects high-entropy strings and structured credentials (provider API keys, Bearer tokens, JWTs, PEM private keys, and database connection strings) and replaces them with `<REDACTED_SECRET_N>`. Secrets are never vaulted or rehydrated. Tenants with `strict_block_secrets = true` reject ingress secrets outright with `HTTP 400` (`secret_blocked`).
-- **Multilingual prompt injection guardrail:** Scans non-`system` messages with a local fine-tuned Indonesian + English `mDeBERTa-v3-base` ONNX INT8 classifier before masking, rejecting detected injections with `HTTP 400` (`prompt_injection_blocked`).
-- **Per-tenant token budget governance:** Tracks monthly UTC token usage per tenant in Redis (`iv:budget:{tenant_id}:{YYYY-MM}`), returning `HTTP 429` (`token_budget_exceeded`) with `Retry-After` once exhausted. Budget checks deliberately fail open on Redis errors so usage counters cannot take down traffic.
-- **Fail-closed security & append-only audit records:** Any failure or timeout in authentication, prompt injection scanning, privacy detection, or ephemeral vault storage rejects the request with `HTTP 503` instead of forwarding raw text. Every terminal outcome writes an immutable, personal-data-free audit record (entity type counts, token usage, latency, and outcome) to PostgreSQL.
-
-## Architecture & API Surface
-
-```mermaid
-flowchart LR
-    Tenant["Tenant App (OpenAI SDK)"] -->|POST /v1/chat/completions| Auth["Virtual Key Auth (SHA-256)"]
-    Auth -->|401 / 503| Tenant
-    Auth --> Budget["Token Budget Gate (Redis, Fail-Open)"]
-    Budget -->|429 + Retry-After| Tenant
-    Budget --> Injection["Prompt Injection Guardrail (ONNX INT8)"]
-    Injection -->|400 / 503 Fail-Closed| Tenant
-    Injection --> Privacy["Privacy Engine (Layer 1 + Layer 2)"]
-    Privacy -->|400 Secret / 503 Fail-Closed| Tenant
-    Privacy -->|TTL Mapping| Vault["Ephemeral Vault (RAM-only Redis)"]
-    Privacy -->|Masked Payload| Upstream["Upstream Provider (OpenAI-Compatible)"]
-    Upstream -->|JSON / SSE Stream| Output["Output Secret Redaction + Stream Rehydrator"]
-    Vault -->|Fetch & Delete| Output
-    Output -->|Rehydrated Response| Tenant
-    Output -.->|Usage & Entity Counts| Audit["Token Budget + Audit Records (PostgreSQL)"]
-```
-
-### HTTP Routes & Observability Headers
-
-| Method | Path | Purpose |
-| :--- | :--- | :--- |
-| `POST` | `/v1/chat/completions` | OpenAI-compatible chat completions (`stream: false` and `stream: true` SSE) |
-| `GET` | `/health` | Process liveness probe |
-| `GET` | `/ready` | Dependency readiness probe (PostgreSQL, Redis, Privacy Engine, and Prompt Injection Guardrail when enabled) |
-| `GET` | `/inspector` | Local dev/demo Live Redaction Inspector UI (`INSPECTOR_ENABLED=true`, no Virtual Key, zero upstream/vault/audit side effects) |
-| `POST` | `/inspector/inspect` | Dev/demo inspection API returning sanitized text, spans, entity counts, secrets redacted, and latency |
-
-Every `/v1/chat/completions` response includes `X-IronVeil-Request-Id`, `X-IronVeil-Entities-Masked`, `X-IronVeil-Secrets-Redacted`, and `X-IronVeil-Overhead-Ms` (plus `Retry-After` on `HTTP 429`). For the full OpenAI-compatible error contract, PostgreSQL schema, and Redis key design, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`GLOSSARY.md`](GLOSSARY.md), and [`docs/adr/`](docs/adr/).
-
-## Benchmark Highlights
+## Proven Accuracy & Benchmarks
 
 All evaluations run locally on CPU (`onnxruntime`, `CPUExecutionProvider`) against strictly unmodified, 100% synthetic frozen datasets verified zero-leakage against all training and validation splits.
 
-- **Layer 1 deterministic privacy detection** achieves `1.0000` F1 and `0.0000` false-positive rate on hard negatives (such as 16-digit order IDs) across every run at `2.90–3.61 ms` CPU `p95`.
-- **Layer 2 neural NER (V1 FP32 GLiNER -> V2 `mDeBERTa-v3` INT8)** cuts model size by `70.8%` (`1103.52 MB` -> `322.17 MB`) and local CPU `p95` latency by `2.3–2.4x` (`179.65–292.36 ms` -> `70.86–128.75 ms`), while reaching `1.0000` `PERSON` char recall, `0.9197` `ADDRESS` char recall, and `0.0000` hard-negative FPR on the unseen 72-sample Indonesian holdout.
-- **Prompt injection guardrail (V1 English-centric DeBERTa-v3 -> V2 multilingual `mDeBERTa-v3` INT8)** cuts Indonesian missed attacks (ASR) by `88%` (`0.3091` -> `0.0364`) and Indonesian false blocks (FPR) by `80%` (`0.3571` -> `0.0714`), raising overall F1 from `0.8681` to `0.9710` on the frozen 180-sample ID+EN dataset.
+- **Layer 1 deterministic privacy & secrets:** `100%` F1 and `0%` hard-negative false-positive rate (including 16-digit order IDs) at `2.9–3.6 ms` CPU `p95`.
+- **Layer 2 neural NER ([`ironveil-mdeberta-v3-ner-v2`](https://huggingface.co/Metiutan/ironveil-mdeberta-v3-ner-v2) ONNX INT8):** Cuts model size by `70.8%` (`1103.5 MB` -> `322.2 MB`) and CPU `p95` latency by `2.3–2.4x` vs. V1 FP32 GLiNER, reaching `100%` `PERSON` recall, `92.0%` `ADDRESS` recall, and `0%` hard-negative FPR on the unseen 72-sample holdout.
+- **Prompt injection guardrail ([`ironveil-mdeberta-v3-prompt-injection-v2`](https://huggingface.co/Metiutan/ironveil-mdeberta-v3-prompt-injection-v2) ONNX INT8):** Cuts missed Indonesian attacks by `88%` (`30.9%` -> `3.6%`) and Indonesian false blocks by `80%` (`35.7%` -> `7.1%`), blocking `97.5%` of attacks overall (`97.1%` F1) on the frozen 180-sample ID+EN+mixed dataset.
 
 | Subsystem & Dataset | V1 Baseline | V2 Active Default (ONNX INT8) | Model Size | Local CPU `p95` |
 | :--- | :--- | :--- | :--- | :--- |
-| **Privacy Layer 1** (Deterministic IDs & Secrets) | `1.0000` F1, `0.0000` Hard-Neg FPR | `1.0000` F1, `0.0000` Hard-Neg FPR | Rule-based | `2.90–3.61 ms` |
-| **Privacy Layer 2 NER** (72-sample Unseen Holdout) | `1.0000` `PERSON` / `0.9255` `ADDRESS` / `0.0417` FPR | **`1.0000`** `PERSON` / **`0.9197`** `ADDRESS` / **`0.0000`** FPR | `1103.52 MB` -> **`322.17 MB`** | `179.65 ms` -> **`70.86–75.05 ms`** |
-| **Privacy Layer 2 NER** (140-sample Synthetic v2) | `1.0000` `PERSON` / `0.9674` `ADDRESS` / `0.0000` FPR | **`0.9758`**\* `PERSON` / **`0.8821`** `ADDRESS` / **`0.0857`** FPR | `1103.52 MB` -> **`322.17 MB`** | `292.36 ms` -> **`117.05–128.75 ms`** |
-| **Prompt Injection Guardrail** (180-sample ID+EN) | `0.8681` F1 (`0.3091` ID ASR, `0.3571` ID FPR) | **`0.9710`** F1 (**`0.0364`** ID ASR, **`0.0714`** ID FPR) | `322.74 MB` (INT8) | `66.54–83.88 ms` -> **`38.00–71.96 ms`** |
+| **Privacy Layer 1** (NIK, NPWP, Phone, Card, Secret) | `100%` F1, `0%` Hard-Neg FPR | **`100%`** F1, **`0%`** Hard-Neg FPR | Rule-based | `2.9–3.6 ms` |
+| **Privacy Layer 2 NER** (72-sample Unseen Holdout) | `100%` `PERSON` / `92.6%` `ADDRESS` / `4.2%` FPR | **`100%`** `PERSON` / **`92.0%`** `ADDRESS` / **`0%`** FPR | `1103.5 MB` -> **`322.2 MB`** | `179.7 ms` -> **`70.9–75.1 ms`** |
+| **Privacy Layer 2 NER** (140-sample Synthetic v2) | `100%` `PERSON` / `96.7%` `ADDRESS` / `0%` FPR | **`97.6%`**\* `PERSON` / **`88.2%`** `ADDRESS` / **`8.6%`** FPR | `1103.5 MB` -> **`322.2 MB`** | `292.4 ms` -> **`117.1–128.8 ms`** |
+| **Prompt Injection** (180-sample ID+EN+Mixed) | `85.0%` blocked, `86.8%` F1 (`30.9%` ID miss, `35.7%` ID FPR) | **`97.5%`** blocked, **`97.1%`** F1 (**`3.6%`** ID miss, **`7.1%`** ID FPR) | `322.7 MB` (INT8) | `66.5–83.9 ms` -> **`38.0–72.0 ms`** |
 
-> \*On the 140-sample synthetic dataset, the `0.9758` `PERSON` char recall reflects `21/869` missed characters across three all-lowercase names, with zero full-name leaks (another part of each name is still masked). Full tables, per-category breakdowns, and CLI reproduction commands live in [`BENCHMARKS.md`](BENCHMARKS.md).
+> \*On the 140-sample synthetic dataset, `97.6%` `PERSON` char recall reflects `21/869` missed characters across three all-lowercase names, with zero full-name leaks (another part of each name is still masked). Full decimals, per-category breakdowns, and CLI reproduction commands live in [`BENCHMARKS.md`](BENCHMARKS.md).
+
+## Core Capabilities
+
+- **Parallel two-layer masking & SSE rehydration:** Runs Layer 1 deterministic validators (Kemendagri NIK, NPWP, phone, Luhn card, Presidio) and Layer 2 `mDeBERTa-v3` ONNX INT8 NER (`PERSON`, `ADDRESS`) concurrently with `Secret > Deterministic > Neural NER` precedence, then restores placeholders over streaming responses via a zero-I/O sliding-window `StreamRehydrator`.
+- **Irreversible secret redaction (ingress & egress):** Redacts API keys, Bearer tokens, JWTs, PEM keys, and DB URIs to `<REDACTED_SECRET_N>` in both directions, with optional per-tenant `strict_block_secrets` (`HTTP 400`).
+- **Multilingual prompt injection guardrail:** Scans non-`system` messages on CPU with a fine-tuned ID+EN `mDeBERTa-v3` ONNX INT8 classifier before masking and rejects attacks with `HTTP 400` (`prompt_injection_blocked`).
+- **Per-tenant token budgets:** Tracks monthly UTC token usage in Redis (`iv:budget:{tenant_id}:{YYYY-MM}`) with `HTTP 429` + `Retry-After` on exhaustion; fails open on Redis errors so counters never block traffic.
+- **Fail-closed security & append-only audits:** Rejects requests with `HTTP 503` on any security or vault failure, and writes immutable, personal-data-free audit records to PostgreSQL.
 
 ## Local Quickstart
 
 ### Prerequisites
 
 - Python `3.12` and [`uv`](https://docs.astral.sh/uv/)
-- Docker Compose (runs PostgreSQL 16 and RAM-only Redis 7)
+- Docker Compose (PostgreSQL 16 + RAM-only Redis 7)
 - An OpenAI-compatible `UPSTREAM_API_KEY` (`.env.example` defaults to Gemini's OpenAI-compatible endpoint)
 
 ### 1. Install Dependencies & Start Infrastructure
@@ -139,14 +126,12 @@ uv run python scripts/create_tenant.py "CS Bank Demo"
 uv run uvicorn ironveil.app:app --host 0.0.0.0 --port 8000
 ```
 
-Verify liveness and readiness:
-
 ```bash
 curl http://localhost:8000/health
 curl http://localhost:8000/ready
 ```
 
-Run the synthetic Indonesian CS Bank demo (covers non-streaming masking and rehydration, streaming SSE rehydration, hard-negative order ID preservation, and one-way secret redaction):
+Run the synthetic Indonesian CS Bank demo (non-streaming, SSE streaming, hard-negative order IDs, and one-way secret redaction):
 
 ```bash
 uv run python scripts/demo_cs_bank.py --api-key iv_live_... --model gemini-2.5-flash
@@ -171,11 +156,51 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
-To test live masking and secret redaction interactively without calling an upstream provider, start IronVeil with `INSPECTOR_ENABLED=true` and open `http://localhost:8000/inspector`.
+To inspect masking interactively without an upstream provider, run with `INSPECTOR_ENABLED=true` and open `http://localhost:8000/inspector`.
+
+## Architecture & API Surface
+
+```mermaid
+flowchart TD
+    Tenant["Tenant App (OpenAI SDK)"] -->|POST /v1/chat/completions| Auth
+
+    subgraph Ingress["Ingress Inspection (Fail-Closed)"]
+        Auth["Virtual Key Auth (SHA-256)"] --> Budget["Token Budget Gate (Redis, Fail-Open)"]
+        Budget --> Injection["Prompt Injection Guardrail (ONNX INT8)"]
+        Injection --> Privacy["Privacy Engine (Layer 1 + Layer 2 NER)"]
+    end
+
+    Privacy -->|TTL Mapping| Vault["Ephemeral Vault (RAM-only Redis)"]
+    Privacy -->|Masked Payload| Upstream["Upstream Provider (OpenAI-Compatible)"]
+
+    subgraph Egress["Egress Restoration & Audit"]
+        Output["Secret Redaction + SSE Stream Rehydrator"]
+        Audit["Token Budget + Non-PII Audit (PostgreSQL)"]
+    end
+
+    Upstream -->|JSON / SSE Stream| Output
+    Vault -->|Fetch & Delete| Output
+    Output -->|Rehydrated Response| Tenant
+    Output -.->|Counts & Usage Only| Audit
+```
+
+*Policy rejections return `HTTP 401` (auth), `HTTP 429` + `Retry-After` (budget), or `HTTP 400` (prompt injection / strict secret block). Any error or timeout in Auth, Prompt Injection, Privacy Engine, or Vault returns `HTTP 503`.*
+
+### HTTP Routes & Observability Headers
+
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `POST` | `/v1/chat/completions` | OpenAI-compatible chat completions (`stream: false` and `stream: true` SSE) |
+| `GET` | `/health` | Process liveness probe |
+| `GET` | `/ready` | Dependency readiness probe (PostgreSQL, Redis, Privacy Engine, and Prompt Injection Guardrail when enabled) |
+| `GET` | `/inspector` | Local dev/demo Live Redaction Inspector UI (`INSPECTOR_ENABLED=true`, no Virtual Key, zero side effects) |
+| `POST` | `/inspector/inspect` | Dev/demo inspection API returning sanitized text, spans, entity counts, secrets redacted, and latency |
+
+Every `/v1/chat/completions` response includes `X-IronVeil-Request-Id`, `X-IronVeil-Entities-Masked`, `X-IronVeil-Secrets-Redacted`, and `X-IronVeil-Overhead-Ms`. For the full error contract, schema, and Redis key design, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`GLOSSARY.md`](GLOSSARY.md), and [`docs/adr/`](docs/adr/).
 
 ## Production Configuration
 
-Both local ONNX detectors default to `false` (`NER_ONNX_ENABLED=false`, `PROMPT_INJECTION_ENABLED=false`) so offline development and tests run without downloading model weights. In production (`APP_ENV=production`), enable both flags. If either stays disabled under `APP_ENV=production`, IronVeil logs a structured `WARNING` (`production_neural_protections_disabled`) at startup without blocking boot.
+Both ONNX detectors default to `false` so offline dev and tests run without downloading weights. In production (`APP_ENV=production`), enable both; if either stays disabled, IronVeil logs a `WARNING` (`production_neural_protections_disabled`) at startup.
 
 ```dotenv
 APP_ENV=production
@@ -207,8 +232,8 @@ PROMPT_INJECTION_TIMEOUT_SECONDS=2.0
   NER_ONNX_MODEL_PATH=/opt/ironveil/models/ner-v2
   PROMPT_INJECTION_MODEL_PATH=/opt/ironveil/models/prompt-injection-v2
   ```
-- **Rollback to V1 FP32 GLiNER:** Set `NER_ONNX_BACKEND=gliner` and either unset `NER_ONNX_MODEL_ID` or set `NER_ONNX_MODEL_ID=onnx-community/gliner_multi-v2.1`. Leaving `NER_ONNX_MODEL_ID` explicitly pinned to the V2 model disables automatic backend model alignment in `Settings` (`src/ironveil/config.py`). Use this only if your workload prioritizes FP32 synthetic recall over the `2.3–2.4x` CPU latency and `70.8%` size savings of V2.
-- **Readiness enforcement:** When enabled, both ONNX detectors fail closed on missing or invalid `config.json` label mappings at load time and latch `is_ready() == False` on runtime inference failures so `/ready` returns `HTTP 503` and orchestrators stop routing traffic.
+- **Rollback to V1 FP32 GLiNER:** Set `NER_ONNX_BACKEND=gliner` and unset `NER_ONNX_MODEL_ID` (or set `onnx-community/gliner_multi-v2.1`). Keeping `NER_ONNX_MODEL_ID` pinned to V2 disables automatic backend alignment in `src/ironveil/config.py`.
+- **Readiness enforcement:** Both ONNX detectors fail closed on missing/invalid `config.json` label maps at load time and latch `is_ready() == False` on runtime inference failures so `/ready` returns `HTTP 503`.
 
 </details>
 
@@ -244,19 +269,18 @@ ironveil/
 
 Full rationale and rejected alternatives live in [`docs/adr/`](docs/adr/):
 
-- **Per-request RAM-only vault ([ADR-0001](docs/adr/0001-per-request-ephemeral-vault.md)):** Scoping placeholder mappings to a single request (deleted immediately after rehydration, with a `120s` TTL crash safety net) keeps IronVeil drop-in compatible with standard OpenAI SDKs without custom session headers and minimizes personal data retention.
-- **Fail-closed privacy vs. fail-open budgets and best-effort audits ([ADR-0002](docs/adr/0002-fail-closed-privacy-gate.md), [ADR-0005](docs/adr/0005-best-effort-audit-logging.md), [ADR-0008](docs/adr/0008-fail-open-token-budget-accounting.md)):** Auth, prompt injection, privacy detection, and vault failures return `HTTP 503` so raw personal data never leaks. By contrast, Redis token-budget errors fail open and PostgreSQL audit write failures fall back to structured non-PII logs so transient accounting issues never discard already-protected responses.
-- **Provider-agnostic proxy with token-only budgets ([ADR-0003](docs/adr/0003-generic-openai-upstream-proxy.md), [ADR-0007](docs/adr/0007-pass-through-model-selection-and-token-only-budgets.md)):** IronVeil forwards the requested `model` verbatim over HTTP to any OpenAI-compatible endpoint and caps usage in tokens rather than USD, avoiding brittle provider-specific translators and pricing tables.
-- **Parallel two-layer detection and one-way secret redaction ([ADR-0004](docs/adr/0004-one-way-secret-redaction-default.md), [ADR-0006](docs/adr/0006-parallel-two-layer-privacy-detection.md)):** Running Layer 1 and Layer 2 concurrently on the original text bounds latency and preserves sentence context for NER, while deterministic precedence guarantees checksum-validated IDs and secrets are never overridden by model spans. Secrets are redacted irreversibly by default so accidental pastes do not break developer workflows, with opt-in `strict_block_secrets` for strict tenants.
-- **Fine-tuned BIO token classifier over quantized GLiNER ([ADR-0009](docs/adr/0009-token-classification-ner-adapter.md)):** Dynamic INT8 quantization compressed GLiNER's sigmoid scores to zero recall at `t=0.50`, whereas FP32 GLiNER exceeded CPU latency targets (`179.65–292.36 ms` `p95`, `1.1 GB`). Switching to an encoder-only `mDeBERTa-v3-base` BIO ONNX INT8 model cut size by `70.8%` and latency by `2.3–2.4x` while passing every check on unseen holdout data.
+- **Per-request RAM-only vault ([ADR-0001](docs/adr/0001-per-request-ephemeral-vault.md)):** Mappings expire right after rehydration (with a `120s` TTL crash safety net), keeping OpenAI SDK compatibility without custom session headers.
+- **Fail-closed security vs. fail-open budgets ([ADR-0002](docs/adr/0002-fail-closed-privacy-gate.md), [ADR-0005](docs/adr/0005-best-effort-audit-logging.md), [ADR-0008](docs/adr/0008-fail-open-token-budget-accounting.md)):** Security and vault errors return `HTTP 503`; Redis budget errors fail open and PostgreSQL audit failures fall back to non-PII structured logs.
+- **Provider-agnostic proxy & token-only budgets ([ADR-0003](docs/adr/0003-generic-openai-upstream-proxy.md), [ADR-0007](docs/adr/0007-pass-through-model-selection-and-token-only-budgets.md)):** Forwards `model` verbatim to any OpenAI-compatible endpoint and caps usage in tokens rather than provider pricing tables.
+- **Parallel detection & one-way secret redaction ([ADR-0004](docs/adr/0004-one-way-secret-redaction-default.md), [ADR-0006](docs/adr/0006-parallel-two-layer-privacy-detection.md)):** Layer 1 and Layer 2 run concurrently on raw text with deterministic precedence; secrets redact irreversibly by default (with opt-in `strict_block_secrets`).
+- **Fine-tuned BIO NER over quantized GLiNER ([ADR-0009](docs/adr/0009-token-classification-ner-adapter.md)):** Dynamic INT8 broke GLiNER's sigmoid scores (`0%` recall at `t=0.50`), so IronVeil uses a fine-tuned `mDeBERTa-v3-base` BIO ONNX INT8 model (`70.8%` smaller, `2.3–2.4x` faster on CPU).
 
 ### Known Limitations
 
-- **Lowercase Indonesian name recall on synthetic data:** V2 Layer 2 NER reaches `1.0000` `PERSON` char recall on the unseen holdout, but `0.9758` on the 140-sample synthetic dataset due to `21/869` missed characters across three all-lowercase names (zero full-name leaks). Closing this gap is planned for a future model iteration.
-- **Multi-turn re-scanning and placeholder numbering:** Because the vault is scoped per request, longer conversations re-scan the full `messages[]` array on every turn, and placeholder numbers (`<IV_NIK_1>`) stay consistent within a request rather than across separate turns.
-- **Boundary-request budget overshoot:** Post-response token accounting allows the single request that crosses a monthly limit to slightly overshoot before subsequent requests receive `HTTP 429`. Streaming token accounting also depends on the upstream honoring `stream_options.include_usage`.
-- **CPU inference bounds:** Running both ONNX models locally avoids GPU dependencies, but request throughput scales with available CPU cores and configured detector timeouts (`PRIVACY_TIMEOUT_SECONDS`, `PROMPT_INJECTION_TIMEOUT_SECONDS`).
-- **OpenAI chat completions surface only:** Vendor-specific API extensions outside the OpenAI chat completions specification are not exposed.
+- **All-lowercase Indonesian names on synthetic data:** V2 NER reaches `100%` `PERSON` recall on unseen holdout, but `97.6%` on the 140-sample synthetic set (`21/869` missed chars across three lowercase names, zero full-name leaks).
+- **Multi-turn re-scanning:** Per-request vaults re-scan the full `messages[]` array each turn; placeholder numbers (`<IV_NIK_1>`) stay consistent within a request rather than across turns.
+- **Boundary-request budget overshoot:** Post-response accounting allows the single crossing request to slightly overshoot before subsequent calls get `HTTP 429`; streaming usage requires upstream support for `stream_options.include_usage`.
+- **CPU throughput & API scope:** Local ONNX throughput scales with CPU cores and detector timeouts, and only the OpenAI chat completions surface is exposed.
 
 ## Development & Verification
 
@@ -267,4 +291,4 @@ uv run mypy
 uv run pytest
 ```
 
-Isolated dataset builders, zero-leakage checks, and Colab GPU fine-tuning notebooks live in [`training/README.md`](training/README.md). Review-time conventions and invariants are documented in [`CODING_STANDARDS.md`](CODING_STANDARDS.md).
+Isolated dataset builders, zero-leakage checks, and Colab GPU fine-tuning notebooks live in [`training/README.md`](training/README.md). Review-time conventions are documented in [`CODING_STANDARDS.md`](CODING_STANDARDS.md).
